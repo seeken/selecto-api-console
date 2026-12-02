@@ -4,6 +4,7 @@
 
 - Add opt-in Playwright smoke checks against synthetic Perl, Go, Elixir, and TypeScript canonical hosts, with per-check results, request evidence, and failure screenshots.
 - Withhold hidden and redacted fields from chooser roles; discover temporal operators in inline OpenAPI schemas and canonical manifest capabilities; accept imported ascending sorts without an explicit direction and canonical manifests served only at the base path.
+- License `@selecto/explorer-client` and `@selecto/canonical-client` under MIT (was Artistic-2.0), matching the MIT single-page apps that bundle them. The root console and `@selecto/web-assets` stay Artistic-2.0.
 
 - Keep the chooser usable when built from the bare prototype (as hosts do headlessly): loading a payload no longer assumes the per-profile pin choices were set up by the constructor.
 
