@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add opt-in Playwright smoke checks against synthetic Perl, Go, Elixir, and TypeScript canonical hosts, with per-check results, request evidence, and failure screenshots.
+- Withhold hidden and redacted fields from chooser roles; discover temporal operators in inline OpenAPI schemas and canonical manifest capabilities; accept imported ascending sorts without an explicit direction and canonical manifests served only at the base path.
+
 - Keep the chooser usable when built from the bare prototype (as hosts do headlessly): loading a payload no longer assumes the per-profile pin choices were set up by the constructor.
 
 - Default Detail, Aggregates, and nested Detail to unpinned envelopes on capable hosts. Add the Request pin checkbox, preserve imported pins and request links, display response fingerprints, and retain mandatory pins for older hosts.

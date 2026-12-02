@@ -1,0 +1,6 @@
+{
+  "perl": {"origin": "http://127.0.0.1:4611", "console": "/console", "resourceAPI": "/api/resource"},
+  "go": {"origin": "http://127.0.0.1:4612"},
+  "elixir": {"origin": "http://127.0.0.1:4623"},
+  "typescript": {"origin": "http://127.0.0.1:4614", "resourceAPI": "/api/resource"}
+}

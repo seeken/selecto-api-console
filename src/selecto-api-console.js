@@ -316,7 +316,14 @@
 
   async function discoverCanonicalAPI(base, fetchJSON) {
     const normalizedBase = normalizeAPIBase(base);
-    const manifest = await fetchJSON(`${normalizedBase}/`);
+    let manifest;
+    try { manifest = await fetchJSON(`${normalizedBase}/`); }
+    catch (error) {
+      // Some canonical hosts publish the base itself without a slash alias.
+      // Retry only an absent route; authentication and server errors must surface.
+      if (error.status !== 404) throw error;
+      manifest = await fetchJSON(normalizedBase);
+    }
     const routes = Array.isArray(manifest.routes) ? manifest.routes : [];
     const route = (operation, fallback) => {
       const match = routes.find((item) => item && item.operation_id === operation && String(item.path || "").startsWith("/"));
@@ -431,10 +438,11 @@
   function relationFields(relation, schemas, joins, prefix, depth, schemaStack, output) {
     if (!relation || depth > MAX_RELATION_DEPTH) return;
     const columns = relation.columns || {};
+    const withheld = new Set([...(relation.hidden_fields || []), ...(relation.redact_fields || [])]);
     const declared = Array.isArray(relation.fields) ? relation.fields : Object.keys(columns);
     declared.slice().sort().forEach((name) => {
       const column = columns[name] || {};
-      if (column.internal) return;
+      if (column.internal || column.hidden || column.redacted || withheld.has(name)) return;
       const path = prefix ? `${prefix}.${name}` : name;
       const fieldLabel = column.label || humanize(name);
       output.push({
@@ -500,7 +508,8 @@
           && !(root && name === (source.primary_key || "id")))
       );
     });
-    return output.sort(compareSemanticFields);
+    const withheld = new Set([...(domain && domain.redact_fields || []), ...(source.redact_fields || []), ...(source.hidden_fields || [])]);
+    return output.filter(field => !withheld.has(field.path)).sort(compareSemanticFields);
   }
 
   function collectFilterFields(domain, fields) {
@@ -2461,9 +2470,16 @@
     }
 
     advertisedFilterOperators() {
-      return schemaParts(this.openapi, this.openapi?.components?.schemas?.SelectoFilter)
+      const operation = this.openapi?.paths?.[this.queryPath]?.post;
+      const body = schemaParts(this.openapi, operation?.requestBody).find(schema => schema.content)?.content;
+      const requestSchemas = schemaParts(this.openapi, body?.["application/json"]?.schema);
+      const querySchemas = requestSchemas.flatMap(schema => [schema, ...schemaParts(this.openapi, schema.properties?.query)]);
+      const filters = querySchemas.flatMap(schema => schemaParts(this.openapi, schema.properties?.filters))
+        .flatMap(schema => schemaParts(this.openapi, schema.items));
+      return [...new Set([...schemaParts(this.openapi, this.openapi?.components?.schemas?.SelectoFilter), ...filters]
         .flatMap(schema => schemaParts(this.openapi, schema.properties?.op))
-        .flatMap(schema => schema.enum || []);
+        .flatMap(schema => schema.enum || []).concat(this.remoteMode && Array.isArray(this.manifest?.query_capabilities?.filters)
+          ? this.manifest.query_capabilities.filters : []))];
     }
 
     queryFilterFields(profile = this.queryProfile) {
@@ -3148,11 +3164,11 @@
       if (payload.order_by !== undefined) {
         if (!Array.isArray(payload.order_by)) throw new Error("order_by must be an array.");
         draft.orders = payload.order_by.map((order) => {
-          if (!isPlainObject(order) || onlyKeys(order, ["field", "direction"]).length || !this.fieldMap.has(order.field) || !["asc", "desc"].includes(order.direction)) {
+          if (!isPlainObject(order) || onlyKeys(order, ["field", "direction"]).length || !this.fieldMap.has(order.field) || ![undefined, "asc", "desc"].includes(order.direction)) {
             throw new Error("Each custom ordering needs a known field and an asc or desc direction.");
           }
           if (this.fieldMap.get(order.field).sortable === false) throw new Error(`${order.field} cannot be used for sorting.`);
-          return {id: String(orderId++), field: order.field, direction: order.direction};
+          return {id: String(orderId++), field: order.field, direction: order.direction === undefined ? "asc" : order.direction};
         });
       }
       if (payload.as_of !== undefined) {

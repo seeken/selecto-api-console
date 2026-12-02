@@ -328,3 +328,10 @@ Drafts and `#request=` links retain the choice. Imported pinned envelopes and
 Explorer handoffs keep pinning enabled. The JSON editor, cURL, and copy-as-code
 use the selected envelope. Responses display their domain fingerprint as
 information; fingerprint drift is an error only when the request supplied a pin.
+
+### Browser smoke against Lead runtimes
+
+The opt-in `npm run smoke:runtimes` attaches to synthetic loopback canonical hosts
+for Perl, Go, Elixir, and TypeScript using Playwright's bundled Chromium. Missing
+hosts skip cleanly. It is separate from the normal unit and packaging checks.
+See [runtime smoke setup and fixture contract](scripts/runtime-smoke/README.md).

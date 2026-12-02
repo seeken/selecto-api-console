@@ -33,9 +33,13 @@
     "build": "node scripts/build.mjs",
     "build:all": "npm run build --workspaces && npm run build",
     "test": "npm run build:all && node --test test/*.test.cjs && npm test --workspaces",
-    "pack:check": "npm run test && npm pack --dry-run && npm pack --dry-run --workspaces && node scripts/pack-clients-check.mjs"
+    "pack:check": "npm run test && npm pack --dry-run && npm pack --dry-run --workspaces && node scripts/pack-clients-check.mjs",
+    "smoke:runtimes": "npm run build:all && node scripts/smoke-runtimes.mjs"
   },
   "engines": {
     "node": ">=18"
+  },
+  "devDependencies": {
+    "playwright": "1.61.1"
   }
 }
