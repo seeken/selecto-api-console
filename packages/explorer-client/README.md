@@ -1,9 +1,13 @@
-# Explorer client
+# @selecto/explorer-client
 
 `@selecto/explorer-client` maps the rendered Explorer's bounded Detail request
 to `remote_query.v1` using a separately published `selecto.explorer-metadata`
 version 1 descriptor. It uses `@selecto/canonical-client` for all HTTP transport
 and exact wire validation. Neither package depends on a UI framework.
+
+```sh
+npm install @selecto/explorer-client
+```
 
 ```js
 import {createExplorerClient} from "@selecto/explorer-client";

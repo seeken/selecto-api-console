@@ -1,10 +1,14 @@
-# Canonical client
+# @selecto/canonical-client
 
 `@selecto/canonical-client` is a dependency-free ESM client for the existing
 `remote_query.v1` profile. It discovers safe same-origin routes, binds requests
 to the published domain fingerprint, preserves native safe HTTP errors, forwards
 AbortSignals, and validates exact scalar types and result shapes. It does not
 authorize fields or decide host query policy.
+
+```sh
+npm install @selecto/canonical-client
+```
 
 ```js
 import {createCanonicalClient} from "@selecto/canonical-client";

@@ -1,15 +1,38 @@
 {
   "name": "@selecto/explorer-client",
-  "version": "0.1.0",
+  "version": "0.6.0",
   "description": "Framework-neutral Detail Explorer adapter for Selecto canonical APIs",
   "type": "module",
   "license": "MIT",
-  "repository": {"type": "git", "url": "git+https://github.com/seeken/selecto-api-console.git", "directory": "packages/explorer-client"},
-  "publishConfig": {"access": "public"},
-  "exports": {".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"}},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seeken/selecto-api-console.git",
+    "directory": "packages/explorer-client"
+  },
+  "homepage": "https://github.com/seeken/selecto-api-console/tree/main/packages/explorer-client#readme",
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "types": "dist/index.d.ts",
-  "files": ["dist", "README.md"],
-  "dependencies": {"@selecto/canonical-client": "0.1.0"},
-  "scripts": {"build": "node ../../scripts/build-client.mjs explorer-client", "test": "node --test"},
-  "engines": {"node": ">=18"}
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@selecto/canonical-client": "^0.6.0"
+  },
+  "scripts": {
+    "build": "node ../../scripts/build-client.mjs explorer-client",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
 }
