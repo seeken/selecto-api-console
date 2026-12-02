@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- License `@selecto/explorer-client` and `@selecto/canonical-client` under MIT (was Artistic-2.0), matching the MIT single-page apps that bundle them. The root console and `@selecto/web-assets` stay Artistic-2.0.
+
 - Keep the chooser usable when built from the bare prototype (as hosts do headlessly): loading a payload no longer assumes the per-profile pin choices were set up by the constructor.
 
 - Default Detail, Aggregates, and nested Detail to unpinned envelopes on capable hosts. Add the Request pin checkbox, preserve imported pins and request links, display response fingerprints, and retain mandatory pins for older hosts.
