@@ -282,3 +282,15 @@ test('Explorer v1 period discovery and translation preserve calendar values at d
   for(const value of ['2026-13','2026-01-15T10']) {const r=structuredClone(baseRequest);r.filters.items[0].value=value;assert.throws(()=>planExplorerV1Query(r,document),/valid calendar period/);}
   due.operators=due.operators.filter(op=>op!=='on');assert.ok(!toExplorerV1Descriptor(document).fields.find(f=>f.id==='source.due_on').filterOperators.includes('on'));assert.throws(()=>planExplorerV1Query(baseRequest,document),/not available/);
 });
+
+test('Explorer read-clock advertisements validate the closed tokens and require supports.as_of',async()=>{
+  const {assertExplorerFeatures,AS_OF_TOKENS}=await import('@selecto/canonical-client');
+  const f=features({overrides:{as_of:true,as_of_tokens:[...AS_OF_TOKENS]}});
+  assert.equal(assertExplorerFeatures(f),f);
+  for(const as_of_tokens of [['Yesterday'],[' yesterday'],['today'],['yesterday','yesterday'],null,'yesterday']) {
+    const bad=structuredClone(f);bad.supports.as_of_tokens=as_of_tokens;
+    assert.throws(()=>assertExplorerFeatures(bad),/as_of_tokens/);
+  }
+  f.supports.as_of=false;assert.throws(()=>assertExplorerFeatures(f),/requires supports.as_of/);
+  delete f.supports.as_of_tokens;assert.equal(assertExplorerFeatures(f),f);
+});

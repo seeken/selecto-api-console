@@ -41,9 +41,14 @@
   ];
 
   const AS_OF_QUICK_PICKS = [
-    ["yesterday", "Yesterday"], ["week", "End of last week"],
-    ["month", "End of last month"], ["quarter", "End of last quarter"], ["year", "End of last year"],
+    ["yesterday", "Yesterday", "yesterday"], ["week", "End of last week", "end_of_last_week"],
+    ["month", "End of last month", "end_of_last_month"], ["quarter", "End of last quarter", "end_of_last_quarter"], ["year", "End of last year", "end_of_last_year"],
   ];
+
+  function asOfTokenLabel(value, resolved) {
+    const pick = AS_OF_QUICK_PICKS.find(([, , token]) => token === value);
+    return pick ? `${pick[1]}${resolved ? ` (${resolved})` : ""}` : "";
+  }
 
   function asOfDay(date) {
     return `${String(date.getFullYear()).padStart(4, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -80,6 +85,7 @@
 
   function asOfSummary(value) {
     if (!value) return "As of today (real clock)";
+    if (asOfTokenLabel(value)) return `As of ${asOfTokenLabel(value)}`;
     try { global.SelectoCanonicalClient.assertAsOf(value); } catch { return `As of ${value} (invalid ISO date or timestamp)`; }
     const [day, time] = value.split("T"), [year, month, date] = day.split("-").map(Number);
     const calendar = new Date(0); calendar.setUTCFullYear(year, month - 1, date);
@@ -2722,19 +2728,35 @@
     }
 
     supportsAsOf(profile = this.queryProfile) {
+      return this.asOfSchemas(profile).length > 0;
+    }
+
+    asOfSchemas(profile = this.queryProfile) {
       // Recursive v2 is a separate closed contract, without the v1 read clock.
-      if (profile === "root" || profile === "aggregate" && this.aggregateFeatures?.supports?.as_of !== true) return false;
+      if (profile === "root" || profile === "aggregate" && this.aggregateFeatures?.supports?.as_of !== true) return [];
       const resource = profile === "flat" && this.state.queryMethod === "get" && this.resourcePath;
       const path = resource ? this.resourcePath : profile === "aggregate" ? this.aggregateQueryPath : this.queryPath;
       const pathSpec = this.openapi?.paths?.[path];
       const operation = pathSpec?.[resource ? "get" : "post"];
       if (resource) return [...(pathSpec?.parameters || []), ...(operation?.parameters || [])]
-        .flatMap(item => schemaParts(this.openapi, item)).some(item => item.in === "query" && item.name === "as_of");
+        .flatMap(item => schemaParts(this.openapi, item)).filter(item => item.in === "query" && item.name === "as_of").map(item => item.schema || {});
       const body = schemaParts(this.openapi, operation?.requestBody).find(item => item.content)?.content;
       const schemas = schemaParts(this.openapi, body?.["application/json"]?.schema);
-      const publishes = schema => Object.hasOwn(schema.properties || {}, "as_of") && schema.properties.as_of !== false;
-      return schemas.some(schema => publishes(schema)
-        || schemaParts(this.openapi, schema.properties?.query).some(publishes));
+      return schemas.flatMap(schema => [schema, ...schemaParts(this.openapi, schema.properties?.query)])
+        .filter(schema => Object.hasOwn(schema.properties || {}, "as_of") && schema.properties.as_of !== false)
+        .map(schema => schema.properties.as_of);
+    }
+
+    asOfTokens(profile = this.queryProfile) {
+      if (!this.supportsAsOf(profile)) return [];
+      const advertised = profile === "aggregate" ? this.aggregateFeatures?.supports?.as_of_tokens
+        : this.asOfSchemas(profile).flatMap(schema => schemaParts(this.openapi, schema)).flatMap(schema => schema.enum || []);
+      return global.SelectoCanonicalClient.AS_OF_TOKENS.filter(token => Array.isArray(advertised) && advertised.includes(token));
+    }
+
+    asOfDisplay(value, profile = this.queryProfile) {
+      const resolved = this.resolvedAsOf;
+      return asOfTokenLabel(value, resolved?.profile === profile && resolved.value === value ? resolved.date : "");
     }
 
     asOfValue(profile = this.queryProfile) {
@@ -2746,6 +2768,7 @@
       if (value === "" || value === undefined) return;
       if (!this.supportsAsOf(profile)) throw new Error("This request schema does not publish as_of.");
       query.as_of = global.SelectoCanonicalClient.assertAsOf(value);
+      if (asOfTokenLabel(value) && !this.asOfTokens(profile).includes(value)) throw new Error("This publication does not publish this as_of token. Choose a quick pick to use a fixed date.");
     }
 
     validateQueryContext(request, profile = this.queryProfile) {
@@ -2773,7 +2796,10 @@
         input.setAttribute("aria-label", caption); input.value = initial;
         label.append(input); row.append(label); return input;
       };
-      if (!parts) {
+      if (asOfTokenLabel(value)) {
+        const input = field("As of date", "date", "text", this.asOfDisplay(value, profile));
+        input.placeholder = "YYYY-MM-DD";
+      } else if (!parts) {
         const input = field("As of (exact ISO value)", "text", "text", value);
         input.maxLength = 45;
       } else {
@@ -2797,17 +2823,23 @@
       }
       const today = element("button", "sac-text-button", "Today"); today.type = "button"; today.dataset.sacAsOfClear = profile;
       row.append(today);
-      const summary = element("span", "sac-as-of-summary", asOfSummary(value));
+      const summary = element("span", "sac-as-of-summary", this.asOfDisplay(value, profile) ? `As of ${this.asOfDisplay(value, profile)}` : asOfSummary(value));
       summary.dataset.sacAsOfSummary = ""; summary.setAttribute("role", "status");
       const picks = element("div", "sac-as-of-picks");
-      for (const [key, caption] of AS_OF_QUICK_PICKS) {
+      for (const [key, caption, token] of AS_OF_QUICK_PICKS) {
         const button = element("button", "sac-text-button", caption);
         button.type = "button"; button.dataset.sacAsOfQuickPick = key; button.dataset.sacAsOfProfile = profile;
+        button.setAttribute("aria-pressed", String(value === token));
         picks.append(button);
       }
-      control.append(row, summary, picks, element("p", "sac-help", parts
+      const help = asOfTokenLabel(value)
+        ? "The host resolves this quick pick in the query time zone on every run. Type a date to use a fixed date. Today clears it."
+        : parts
         ? "Optional. Today clears it and uses the real clock. Weeks start on Monday."
-        : "This value is kept exactly as imported because the date and time pickers cannot represent it. Edit the text to change it, or use a quick pick. Today clears it."));
+        : "This value is kept exactly as imported because the date and time pickers cannot represent it. Edit the text to change it, or use a quick pick. Today clears it.";
+      const fallback = this.asOfTokens(profile).length < AS_OF_QUICK_PICKS.length
+        ? " Quick picks without host token support use the browser calendar and save a fixed date." : "";
+      control.append(row, summary, picks, element("p", "sac-help", help + fallback));
       container.append(control);
     }
 
@@ -2840,6 +2872,13 @@
       }
       this.changeAsOf(value, profile);
       control.querySelector("[data-sac-as-of-summary]").textContent = asOfSummary(value);
+      // A complete typed date replaces the symbolic label with the native picker.
+      if (part === "date" && target.type === "text" && (!value || /^\d{4}-\d{2}-\d{2}$/.test(value))) {
+        try {
+          if (value) global.SelectoCanonicalClient.assertAsOf(value);
+          this.refreshAsOf(control, profile);
+        } catch { /* Keep incomplete/invalid text editable. */ }
+      }
     }
 
     toggleAsOfTime(control, profile) {
@@ -2858,6 +2897,7 @@
 
     changeAsOf(value, profile = this.queryProfile) {
       if (!this.supportsAsOf(profile)) return;
+      this.resolvedAsOf = null;
       if (profile === "nested") this.nestedChanged(intent => {if (value) intent.as_of = value; else delete intent.as_of;}, false);
       else if (profile === "aggregate") {
         this.cancelQuery(); this.state.response = null; this.clearQueryResult();
@@ -4919,7 +4959,9 @@
       const quickClock = event.target.closest("[data-sac-as-of-quick-pick]");
       if (quickClock) {
         const profile = quickClock.dataset.sacAsOfProfile;
-        this.changeAsOf(asOfQuickPick(quickClock.dataset.sacAsOfQuickPick, this.asOfNow()), profile);
+        const pick = quickClock.dataset.sacAsOfQuickPick;
+        const token = AS_OF_QUICK_PICKS.find(([key]) => key === pick)?.[2];
+        this.changeAsOf(this.asOfTokens(profile).includes(token) ? token : asOfQuickPick(pick, this.asOfNow()), profile);
         this.refreshAsOf(quickClock.closest("[data-sac-as-of-control]"), profile);
         return;
       }
@@ -6411,6 +6453,18 @@
     }
 
     renderResponse(payload) {
+      this.resolvedAsOf = null;
+      const echoed = payload?.ok === true && payload?.meta?.as_of;
+      const resolved = payload?.meta?.as_of_date;
+      if (asOfTokenLabel(echoed) && /^\d{4}-\d{2}-\d{2}$/.test(resolved || "")) {
+        try {
+          global.SelectoCanonicalClient.assertAsOf(resolved);
+          this.resolvedAsOf = {profile: this.queryProfile, value: echoed, date: resolved};
+        } catch { /* Ignore malformed optional display metadata. */ }
+      }
+      this.root.querySelectorAll(`[data-sac-as-of-control="${this.queryProfile}"]`).forEach(control => {
+        this.renderAsOf(control.parentElement, this.queryProfile);
+      });
       const fingerprint = this.root.querySelector("[data-sac-response-fingerprint]");
       if (fingerprint) {
         const value = payload?.ok === true && payload.data?.domain?.fingerprint;
@@ -6421,7 +6475,7 @@
       if (clock) {
         const value = payload?.ok === true && payload?.meta?.as_of;
         clock.hidden = typeof value !== "string" || !value;
-        clock.textContent = clock.hidden ? "" : `As of ${value}`;
+        clock.textContent = clock.hidden ? "" : `As of ${this.asOfDisplay(value) || value}`;
       }
       this.root.querySelector("[data-sac-empty-response]").hidden = true;
       this.root.querySelector("[data-sac-response-json]").textContent = JSON.stringify(payload, null, 2);

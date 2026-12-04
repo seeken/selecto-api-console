@@ -207,15 +207,18 @@ function validatePeriodOnFilters(filters, fields) {
     assertPeriodOn(filter.value, field?.type || "datetime");
   }
 }
-// remote-query v1: shape plus calendar/time/offset correctness (no clock access).
+export const AS_OF_TOKENS = Object.freeze(["yesterday", "end_of_last_week", "end_of_last_month", "end_of_last_quarter", "end_of_last_year"]);
+
+// Validate the wire value only. Symbolic clocks are resolved once by the host.
 export function assertAsOf(value) {
+  if (AS_OF_TOKENS.includes(value)) return value;
   const match = typeof value === "string" && value.length <= 45
     && /^([0-9]{4}-[0-9]{2}-[0-9]{2})(?:T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})?)?$/.exec(value);
   const zone = match && match[6];
   if (!match || value.startsWith("0000-") || !validDate(match[1])
       || (match[2] !== undefined && (+match[2] > 23 || +match[3] > 59 || +match[4] > 59))
       || (zone && zone !== "Z" && (+zone.slice(1, 3) > 23 || +zone.slice(4) > 59))) {
-    throw new CanonicalWireError("as_of", "must be a valid ISO date or timestamp");
+    throw new CanonicalWireError("as_of", "must be a valid ISO date or timestamp, or a supported as_of token");
   }
   return value;
 }
@@ -844,7 +847,8 @@ export function parseNestedDetailRequestText(text,options) {
 }
 function nestedEcho(meta,context,required) {
   if(meta===undefined){if(required)throw new CanonicalWireError("nested.meta","context required");return;}
-  keys(meta,["selecto_nested_detail","request_id","as_of"],"nested.meta");if(Object.hasOwn(meta,"as_of"))assertAsOf(meta.as_of);if(Object.hasOwn(meta,"request_id"))nestedRequestId(meta.request_id);
+  keys(meta,["selecto_nested_detail","request_id","as_of","as_of_date"],"nested.meta");if(Object.hasOwn(meta,"as_of"))assertAsOf(meta.as_of);if(Object.hasOwn(meta,"request_id"))nestedRequestId(meta.request_id);
+  if(Object.hasOwn(meta,"as_of_date") && (typeof meta.as_of_date !== "string" || !validDate(meta.as_of_date) || meta.as_of_date.startsWith("0000-") || (meta.as_of !== undefined && !AS_OF_TOKENS.includes(meta.as_of) && meta.as_of !== meta.as_of_date))) throw new CanonicalWireError("nested.meta.as_of_date","resolved calendar date required");
   if(Object.hasOwn(meta,"selecto_nested_detail")){exactKeys(meta.selecto_nested_detail,["profile","fingerprint","publication","revision"],"nested.meta.context");if(Object.keys(context).some(k=>meta.selecto_nested_detail[k]!==context[k]))throw new CanonicalWireError("nested.meta.context","context drift");}
   else if(required)throw new CanonicalWireError("nested.meta.context","missing admitted context");
 }
@@ -907,6 +911,11 @@ export function assertExplorerFeatures(value, context = {}) {
   if (context.manifest && context.manifest.domain.fingerprint !== value.domain.fingerprint) throw new CanonicalWireError("features.domain.fingerprint", "differs from manifest fingerprint");
   if (context.entry && (context.entry.id !== value.domain.id || context.entry.publication !== value.domain.publication)) throw new CanonicalWireError("features.domain", "differs from catalog publication");
   const supports = record(value.supports, "features.supports");
+  if (Object.hasOwn(supports, "as_of")) bool(supports.as_of, "features.supports.as_of");
+  if (Object.hasOwn(supports, "as_of_tokens")) {
+    stringArray(supports.as_of_tokens, "features.supports.as_of_tokens", AS_OF_TOKENS);
+    if (supports.as_of !== true) throw new CanonicalWireError("features.supports.as_of_tokens", "requires supports.as_of");
+  }
   for (const flag of explorerSupportFlags) bool(supports[flag], `features.supports.${flag}`);
   oneOf(supports.timezones, ["utc", "iana"], "features.supports.timezones");
   stringArray(supports.export, "features.supports.export", Object.keys(explorerExportMediaTypes));

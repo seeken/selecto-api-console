@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep As of quick picks symbolic on hosts advertising the five read-clock tokens. Preserve tokens in requests, drafts, private state, copied JSON/cURL and request links; restore imported picks and show host-resolved dates after runs. Older hosts retain browser-resolved fixed dates with an explanatory label.
+- Extend shared client validation and declarations for symbolic read clocks and nested `meta.as_of_date`; validate Explorer token advertisements.
+- Refresh every clock control after a response so the visible POST date shows the host-resolved date when a hidden resource control precedes it.
 - Colour picked fields, groups, measures and filters by pick order instead of by a hash of the field name, so neighbouring picks never share a colour and no colour repeats until all eight are in use. The palette now has eight distinct hues (red and gold replace a second blue and a second orange).
 
 - Add opt-in Playwright smoke checks against synthetic Perl, Go, Elixir, and TypeScript canonical hosts, with per-check results, request evidence, and failure screenshots.

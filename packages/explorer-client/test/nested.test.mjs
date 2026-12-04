@@ -105,3 +105,17 @@ for (const [code, status] of [
       error instanceof c.CanonicalHttpError && error.status === status && error.code === code && c.nestedDetailRefusal(error) === null);
   });
 }
+
+test("nested symbolic clocks survive intent validation, query translation, URLs and private snapshots",()=>{
+  const x=context();
+  for(const as_of of c.AS_OF_TOKENS) {
+    const i={...fullIntent(x),as_of},s={format:"selecto.nested-detail-state",format_version:1,intent:i};
+    assert.equal(e.assertNestedDetailIntent(i,x).as_of,as_of);
+    assert.equal(e.toNestedDetailQuery(i,x).as_of,as_of);
+    assert.equal(e.decodeNestedDetailState(e.encodeNestedDetailState(s),x).intent.as_of,as_of);
+    assert.equal(e.parseNestedDetailState(JSON.stringify(s),x).intent.as_of,as_of);
+    const href=e.nestedDetailConsoleHref('/console',s);
+    assert.equal(e.decodeNestedDetailState(new URLSearchParams(href.split('#')[1]).get('nested_request'),x).intent.as_of,as_of);
+  }
+  for(const as_of of ['today','Yesterday',' yesterday','yesterday ',null])assert.throws(()=>e.assertNestedDetailIntent({...fullIntent(x),as_of},x),/as_of/);
+});

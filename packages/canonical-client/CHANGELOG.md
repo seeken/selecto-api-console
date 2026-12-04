@@ -2,6 +2,8 @@
 
 ## 0.6.0 - 2026-12-14
 
+- Accept the five symbolic `as_of` tokens without resolving them locally; publish token/value declarations, validate Explorer token advertisements, and admit nested resolved `meta.as_of_date` echoes.
+
 First public beta release. `@selecto/canonical-client` is a dependency-free ESM
 client for Selecto canonical domain APIs, with TypeScript declarations,
 licensed MIT. Requires Node.js 22 or later.

@@ -61,9 +61,23 @@ When the request's OpenAPI schema publishes `as_of`, an optional **As of**
 control beside the filters offers a native date picker. **Add time** reveals a
 time picker with seconds and the browser's UTC offset for the selected date
 and time; choose UTC (`Z`) or an explicit `+HH:MM`/`-HH:MM` offset instead if
-needed. **Remove time** returns to a date-only value. Quick picks use the real
-browser calendar: Yesterday and the last day of the previous week (Sunday),
-month, quarter or year. A readable summary shows the chosen date and time.
+needed. **Remove time** returns to a date-only value. Quick picks offer Yesterday
+and the end of the previous week (Sunday), month, quarter or year. On hosts
+advertising tokens, they send `yesterday`, `end_of_last_week`,
+`end_of_last_month`, `end_of_last_quarter` or `end_of_last_year`. The field shows
+the picked label, then the host's `meta.as_of_date` after a run, for example
+**Yesterday (2026-12-03)**. The request keeps the token, including saved/private
+state, `#request=` links, copied JSON and cURL, so it resolves anew on each run.
+The host uses its trusted clock in the query `timezone` (UTC when absent),
+with Monday-start weeks. A typed date remains a fixed ISO date.
+
+Token support comes from the selected Detail/nested request's OpenAPI `as_of`
+enum (including local references and `anyOf`) or Aggregates' Explorer
+`supports.as_of_tokens` with `supports.as_of: true`. Without the selected token's
+advertisement, quick picks use the browser calendar and the UI explains that
+the saved value is a fixed date. Imported tokens restore their quick pick;
+unadvertised tokens are refused before transport. A readable summary shows
+the chosen date and time.
 Imported fractional seconds and legacy timestamps without an offset stay
 verbatim in a labelled text field with an explanatory note. **Today**
 clears the value and restores the real clock. Impossible dates, times and offsets
@@ -73,7 +87,8 @@ Bare queries send top-level `as_of`; versioned envelopes send `query.as_of`.
 Aggregate and nested controls follow their own request route's schema.
 Recursive v2 has a separate closed contract without this v1 member. Resource
 GETs expose it only if the route publishes an `as_of` query parameter. A
-response's `meta.as_of` echo appears beside the result as **As of …**.
+response's exact `meta.as_of` echo appears beside the result as **As of …**,
+with the label and resolved `meta.as_of_date` for tokens.
 
 Fields follow their published roles: a field with `filterable: false` (or
 `query_filterable: false`) is not offered as a filter, and one with

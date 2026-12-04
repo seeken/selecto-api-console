@@ -3,12 +3,12 @@
   "version": "0.5.0",
   "assets": {
     "selecto-api-console.js": {
-      "bytes": 578282,
-      "sha256": "46f6ef33ee011f1973c20e7cb331b15c664e03063918c6762d38a7a02d9e3f09"
+      "bytes": 582580,
+      "sha256": "f271661a31ad87867dc5fa253b76d4146f962455ef074fca6f1e288166b51c27"
     },
     "selecto-api-console.css": {
-      "bytes": 28455,
-      "sha256": "4bfff40c89c1d40ee0845ffaa350f1efd37a5cb36ff071f95c97fd766e07c939"
+      "bytes": 28568,
+      "sha256": "313c4f7806d3706d6184ef3aa44c72b4e9a08d1d78b59f69d6ac9e5fa1dab63c"
     },
     "selecto-importer.js": {
       "bytes": 44558,

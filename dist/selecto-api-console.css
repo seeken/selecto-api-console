@@ -439,6 +439,7 @@ code, pre, textarea.sac-request-editor {
 .sac-as-of-fields input[readonly] { color: var(--sac-muted); background: var(--sac-surface-2); }
 .sac-as-of-summary { display: block; margin-top: .5rem; color: var(--sac-text); font-size: .82rem; overflow-wrap: anywhere; }
 .sac-as-of-picks { display: flex; flex-wrap: wrap; gap: .15rem .65rem; margin-top: .3rem; }
+.sac-as-of-picks [aria-pressed="true"] { color: var(--sac-text); font-weight: 600; text-decoration: underline; }
 
 .sac-request-card { overflow: hidden; }
 .sac-request-card .sac-card-heading { min-height: 3.5rem; margin: 0; padding: .7rem 1rem; border-bottom: 1px solid var(--sac-border); background: var(--sac-surface-2); }

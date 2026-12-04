@@ -2,6 +2,8 @@
 
 ## 0.6.0 - 2026-12-14
 
+- Preserve symbolic `as_of` values through nested intent validation, query translation, state URLs and private snapshots; expose the shared read-clock types.
+
 First public beta release. `@selecto/explorer-client` is a framework-neutral adapter
 that connects Selecto web explorers to canonical domain APIs. It ships as ESM
 with TypeScript declarations, licensed MIT, and depends on

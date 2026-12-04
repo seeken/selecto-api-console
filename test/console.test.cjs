@@ -1245,7 +1245,7 @@ test("renders result headers and cells for both column shapes", () => {
       "[data-sac-result-head]": new FakeNode("thead"),
       "[data-sac-result-body]": new FakeNode("tbody"),
     };
-    const consoleInstance = new api.APIConsole({dataset: {}, querySelector: (selector) => nodes[selector] || null});
+    const consoleInstance = new api.APIConsole({dataset: {}, querySelector: (selector) => nodes[selector] || null, querySelectorAll: () => []});
     consoleInstance.updateCurl = () => {};
     consoleInstance.switchResultTab = (tab) => { consoleInstance.shownTab = tab; };
     const table = () => ({
@@ -1574,7 +1574,7 @@ test("canonical page status survives result rendering alongside the legacy pager
       "[data-sac-result-head]": new FakeNode("thead"),
       "[data-sac-result-body]": new FakeNode("tbody"),
     };
-    const consoleInstance = new api.APIConsole({dataset: {}, querySelector: selector => nodes[selector] || null});
+    const consoleInstance = new api.APIConsole({dataset: {}, querySelector: selector => nodes[selector] || null, querySelectorAll: () => []});
     consoleInstance.state.queryMethod = "post";
     consoleInstance.state.rawDirty = true;
     consoleInstance.updateCurl = () => {};

@@ -82,3 +82,14 @@ features revision) and validates the result (`assertExplorerResult`: binding,
 column roles, scalar codecs, `row_meta`, `complete`, `total_count`, page) and
 exact numeric lexemes; `exportExplorer(manifest, features, query, format)`
 returns the download's bytes, media type and attachment filename.
+
+`assertAsOf` accepts ISO dates/timestamps and the closed `AS_OF_TOKENS` set:
+`yesterday`, `end_of_last_week`, `end_of_last_month`, `end_of_last_quarter`,
+`end_of_last_year`. `AsOfToken` names the symbolic values in TypeScript;
+`AsOf` also permits ISO strings. Builders preserve the exact value without
+reading a clock. Check the request's OpenAPI `as_of` enum or Explorer
+`supports.as_of_tokens` (requires `supports.as_of: true`) before sending tokens.
+The host resolves once per request in the query timezone (UTC by default),
+using Monday-start weeks. Success metadata echoes the token in `meta.as_of`
+and the resolved calendar date in `meta.as_of_date`; nested validation admits
+this metadata. ISO dates and timestamps keep their existing validation.

@@ -209,3 +209,13 @@ The explorer profile preserves case-insensitive text intent as `contains_ci`,
 `ends_with_ci`). These are additive `ExplorerFilterOperator` values. Framework
 state codecs and operator types must retain them. Raw joined paths fall back to
 SPA-style words (`supplier.region_name` -> `Supplier Region Name`).
+
+Nested Detail intents accept ISO dates/timestamps and the five symbolic
+`as_of` values: `yesterday`, `end_of_last_week`, `end_of_last_month`,
+`end_of_last_quarter`, `end_of_last_year`. Validation delegates to the canonical
+client; query translation, saved/private snapshots and state URLs retain the
+exact string. `AsOf` and `AsOfToken` types are re-exported. Check the host's
+OpenAPI `as_of` enum before sending a nested token; Explorer/Aggregates
+advertise tokens in `supports.as_of_tokens` with `supports.as_of: true`.
+Resolution belongs to the host's trusted clock in the query timezone; clients
+preserve the token and can display the response's `meta.as_of_date`.
