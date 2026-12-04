@@ -68,8 +68,17 @@ advertising tokens, they send `yesterday`, `end_of_last_week`,
 the picked label, then the host's `meta.as_of_date` after a run, for example
 **Yesterday (2026-12-03)**. The request keeps the token, including saved/private
 state, `#request=` links, copied JSON and cURL, so it resolves anew on each run.
-The host uses its trusted clock in the query `timezone` (UTC when absent),
-with Monday-start weeks. A typed date remains a fixed ISO date.
+The host resolves tokens in the effective query `timezone`, with Monday-start
+weeks. When `timezone` is absent, the host default zone or database session
+zone applies. A configured host clock still pins today; otherwise, when the
+zone comes from the database, its current date supplies today. A typed date
+remains a fixed ISO date.
+
+**Use timezone** is optional: an empty field uses the host default or database
+zone, rather than implying UTC. After a successful run, the empty field shows
+the effective zone returned in `meta.timezone`, without filling it into the
+request. Send `timezone: "UTC"` explicitly to request UTC; imports, drafts,
+copied requests and request links preserve that distinction.
 
 Token support comes from the selected Detail/nested request's OpenAPI `as_of`
 enum (including local references and `anyOf`) or Aggregates' Explorer
@@ -80,8 +89,8 @@ unadvertised tokens are refused before transport. A readable summary shows
 the chosen date and time.
 Imported fractional seconds and legacy timestamps without an offset stay
 verbatim in a labelled text field with an explanatory note. **Today**
-clears the value and restores the real clock. Impossible dates, times and offsets
-are refused before Run. The value survives request import, form edits, query
+clears the value and restores the host's default read clock. Impossible dates,
+times and offsets are refused before Run. The value survives request import, form edits, query
 URLs, profile drafts and nested private state, and appears in the cURL body.
 Bare queries send top-level `as_of`; versioned envelopes send `query.as_of`.
 Aggregate and nested controls follow their own request route's schema.
@@ -293,7 +302,8 @@ Every Run refreshes authenticated catalog, manifest, full domain and sidecar.
 Publication or revision drift blocks submission and retains the draft. The raw
 query editor uses strict selected-profile validation and sends valid pasted
 bytes unchanged. This first browser mode requires explicit `timezone: "UTC"`
-in manual JSON too; the wider HTTP timezone contract is unchanged. Unsupported members, duplicate keys or invalid numeric tokens
+in manual JSON and chooser imports too. The shared HTTP client supports
+omitted zones. Unsupported members, duplicate keys or invalid numeric tokens
 refuse locally; **Reset JSON** returns to the retained complete builder draft.
 Omitted limit and offset use the published defaults when mapping the response;
 the transmitted raw request remains unchanged.

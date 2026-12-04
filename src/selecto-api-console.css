@@ -431,6 +431,9 @@ code, pre, textarea.sac-request-editor {
 .sac-inline-controls { gap: .6rem; }
 .sac-inline-controls label { flex: 1; }
 .sac-inline-controls input { margin-top: .35rem; }
+.sac-timezone-fields { flex-wrap: wrap; }
+.sac-timezone-fields input { flex: 1 1 10rem; min-width: 0; }
+.sac-timezone-fields .sac-as-of-summary { flex: 1 1 9rem; }
 .sac-as-of { margin-top: .6rem; }
 .sac-as-of-fields { flex-wrap: wrap; align-items: flex-end; }
 .sac-as-of-fields label { flex: 1 1 9rem; margin-top: .25rem; }

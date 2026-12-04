@@ -2,6 +2,8 @@
 
 ## 0.6.0 - 2026-12-14
 
+- Keep omitted execution timezones host-resolved in capability checks and document database-zone defaults and explicit UTC nested imports.
+
 - Preserve symbolic `as_of` values through nested intent validation, query translation, state URLs and private snapshots; expose the shared read-clock types.
 
 First public beta release. `@selecto/explorer-client` is a framework-neutral adapter

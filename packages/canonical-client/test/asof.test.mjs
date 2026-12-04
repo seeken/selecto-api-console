@@ -38,12 +38,26 @@ test('nested metadata admits resolved dates but refuses invalid dates and incons
   f.result.meta.as_of='2026-12-03T00:00:00Z';assert.throws(()=>assertNestedDetailResult(f.result,options),/as_of_date/);
 });
 
+test('nested responses admit the database timezone and validate optional zone echoes',()=>{
+  const f=fixture(),options={query:f.query,features:f.features,context:f.context};
+  delete options.query.timezone;
+  for(const timezone of ['America/Los_Angeles','Asia/Tokyo','UTC']) {
+    f.result.meta.timezone=timezone;
+    assert.equal(assertNestedDetailResult(f.result,options).meta.timezone,timezone);
+  }
+  for(const timezone of [null,1,'','unknown/zone']) {
+    f.result.meta.timezone=timezone;
+    assert.throws(()=>assertNestedDetailResult(f.result,options),/timezone/);
+  }
+  delete f.result.meta.timezone;assertNestedDetailResult(f.result,options);
+});
+
 test('JSON exports preserve symbolic requests and the complete host clock metadata as bytes',async()=>{
   const manifest={routes:[{method:'POST',path:'/api/items/explorer-query',operation_id:'queryExplorer'}]};
   const features={domain:{fingerprint:'fp'},revision:'rev',supports:{export:['json']}};
-  for(const as_of of tokens) {
-    const query={select:['id'],as_of,timezone:'UTC',export:{all_rows:true,shape:'rows'}};
-    const payload={ok:true,meta:{as_of,as_of_date:'1994-12-30'},data:{rows:[[1]]}},json=JSON.stringify(payload);
+  for(const as_of of tokens) for(const timezone of [undefined,'UTC']) {
+    const query={select:['id'],as_of,...(timezone===undefined?{}:{timezone}),export:{all_rows:true,shape:'rows'}};
+    const payload={ok:true,meta:{as_of,as_of_date:'1994-12-30',timezone:timezone||'America/Los_Angeles'},data:{rows:[[1]]}},json=JSON.stringify(payload);
     let calls=0;
     const client=createCanonicalClient({fetch:async(path,init)=>{
       calls++;assert.equal(path,'/api/items/explorer-query');assert.equal(init.headers.get('accept'),'application/json');

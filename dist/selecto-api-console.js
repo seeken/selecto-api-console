@@ -849,7 +849,8 @@ function parseNestedDetailRequestText(text,options) {
 }
 function nestedEcho(meta,context,required) {
   if(meta===undefined){if(required)throw new CanonicalWireError("nested.meta","context required");return;}
-  keys(meta,["selecto_nested_detail","request_id","as_of","as_of_date"],"nested.meta");if(Object.hasOwn(meta,"as_of"))assertAsOf(meta.as_of);if(Object.hasOwn(meta,"request_id"))nestedRequestId(meta.request_id);
+  keys(meta,["selecto_nested_detail","request_id","as_of","as_of_date","timezone"],"nested.meta");if(Object.hasOwn(meta,"as_of"))assertAsOf(meta.as_of);if(Object.hasOwn(meta,"request_id"))nestedRequestId(meta.request_id);
+  if(Object.hasOwn(meta,"timezone"))assertTimezone(meta.timezone);
   if(Object.hasOwn(meta,"as_of_date") && (typeof meta.as_of_date !== "string" || !validDate(meta.as_of_date) || meta.as_of_date.startsWith("0000-") || (meta.as_of !== undefined && !AS_OF_TOKENS.includes(meta.as_of) && meta.as_of !== meta.as_of_date))) throw new CanonicalWireError("nested.meta.as_of_date","resolved calendar date required");
   if(Object.hasOwn(meta,"selecto_nested_detail")){exactKeys(meta.selecto_nested_detail,["profile","fingerprint","publication","revision"],"nested.meta.context");if(Object.keys(context).some(k=>meta.selecto_nested_detail[k]!==context[k]))throw new CanonicalWireError("nested.meta.context","context drift");}
   else if(required)throw new CanonicalWireError("nested.meta.context","missing admitted context");
@@ -1767,8 +1768,8 @@ function planExplorerV1(request, features, options) {
   if (!Number.isSafeInteger(request.page.number) || request.page.number < 1) refuse("request.page.number", "expected a page number of at least 1", "invalid_query");
   if (!Number.isSafeInteger(request.page.size) || request.page.size < 1) refuse("request.page.size", "expected a page size of at least 1", "invalid_query");
   const pageLimit = request.page.size, pageOffset = (request.page.number - 1) * request.page.size;
-  const zone = query.timezone ?? "UTC";
-  const instant = (target, path) => { if (target.type === "utc_datetime" && supports.timezones === "utc" && zone !== "UTC") refuse(path, "this host converts instants to UTC only"); };
+  // Omitted zones stay host-resolved; utc-only hosts resolve them to UTC.
+  const instant = (target, path) => { if (target.type === "utc_datetime" && supports.timezones === "utc" && query.timezone !== undefined && query.timezone !== "UTC") refuse(path, "this host converts instants to UTC only"); };
 
   let grid = false, rollup = false, groupIds = [], aggregateIds = [];
   if (view === "detail") {
@@ -3615,8 +3616,11 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
                   <p class="sac-help" data-sac-response-filename-help></p>
                 </div>
                 <label class="sac-label" for="sac-timezone">Use timezone</label>
-                <input id="sac-timezone" type="text" placeholder="America/New_York" data-sac-timezone>
-                <p class="sac-help">Applies an IANA timezone to UTC and epoch date/time fields and filters.</p>
+                <div class="sac-inline-controls sac-timezone-fields">
+                  <input id="sac-timezone" type="text" placeholder="Database zone" aria-describedby="sac-timezone-summary sac-timezone-help" data-sac-timezone>
+                  <span id="sac-timezone-summary" class="sac-as-of-summary" role="status" data-sac-timezone-summary hidden></span>
+                </div>
+                <p id="sac-timezone-help" class="sac-help">Optional IANA timezone for dates, times and filters. Empty uses the host default or database zone.</p>
                 </div>
                 <p class="sac-import-message" data-kind="error" data-sac-aggregate-errors="page" role="status" aria-live="polite" hidden></p>
               </section>
@@ -4548,6 +4552,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       this.root.querySelector("[data-sac-limit]").value = this.state.limit;
       this.root.querySelector("[data-sac-offset]").value = this.state.offset;
       this.root.querySelector("[data-sac-timezone]").value = this.state.timezone;
+      this.renderTimezone();
       const segmentOptions = this.segmentOptions();
       this.root.querySelector("[data-sac-segment-list]").hidden = !segmentOptions.length;
       this.renderSegments(segmentOptions);
@@ -5123,6 +5128,14 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       }
     }
 
+    renderTimezone() {
+      const summary = this.root.querySelector("[data-sac-timezone-summary]");
+      if (!summary) return;
+      const zone = !String(this.state.timezone || "").trim() && this.resolvedTimezone;
+      summary.hidden = !zone;
+      summary.textContent = zone ? `Using ${zone}` : "";
+    }
+
     renderAsOf(container, profile = this.queryProfile) {
       if (!container) return;
       container.replaceChildren();
@@ -5175,13 +5188,15 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         picks.append(button);
       }
       const help = asOfTokenLabel(value)
-        ? "The host resolves this quick pick in the query time zone on every run. Type a date to use a fixed date. Today clears it."
+        ? "The host resolves this quick pick on every run. Type a date to use a fixed date. Today clears it."
         : parts
-        ? "Optional. Today clears it and uses the real clock. Weeks start on Monday."
+        ? "Optional. Today clears it and uses the host's clock. Weeks start on Monday."
         : "This value is kept exactly as imported because the date and time pickers cannot represent it. Edit the text to change it, or use a quick pick. Today clears it.";
       const fallback = this.asOfTokens(profile).length < AS_OF_QUICK_PICKS.length
         ? " Quick picks without host token support use the browser calendar and save a fixed date." : "";
-      control.append(row, summary, picks, element("p", "sac-help", help + fallback));
+      const zoneNote = this.asOfTokens(profile).length
+        ? " Host quick picks use the query time zone: the host default or database zone when empty." : "";
+      control.append(row, summary, picks, element("p", "sac-help", help + zoneNote + fallback));
       container.append(control);
     }
 
@@ -5601,7 +5616,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       if (payload.request_id !== undefined) throw new Error("Request IDs stay in manual JSON mode.");
       const query = parsed.query;
       this.validateQueryContext(query, "nested");
-      if (query.timezone !== undefined && query.timezone !== "UTC") throw new Error("The nested chooser requires UTC.");
+      if (query.timezone !== "UTC") throw new Error("The nested chooser requires explicit timezone UTC.");
       const intent = global.SelectoExplorerClient.createNestedDetailIntent(context.features);
       const roots = new Map(context.features.root_fields.map(field => [field.path, field.id]));
       const children = new Map(context.features.collections[0].fields.map(field => [field.path, field.id]));
@@ -5783,7 +5798,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       const normalized = structuredClone(query);
       // Only contract-defined defaults are comparable with their omission.
       // The host's default limit is not published, so never infer one here.
-      const defaults = {offset: 0, row_format: "arrays", timezone: "UTC", count: "none", rollup: false, cube: false, complete: false,
+      const defaults = {offset: 0, row_format: "arrays", count: "none", rollup: false, cube: false, complete: false,
         filters: [], order_by: [], segments: [], parameters: {}};
       for (const [key, value] of Object.entries(defaults)) if (JSON.stringify(normalized[key]) === JSON.stringify(value)) delete normalized[key];
       if (Array.isArray(normalized.order_by)) normalized.order_by.forEach(order => { if (order.direction === "asc") delete order.direction; });
@@ -7664,7 +7679,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       else if (target.matches("[data-sac-filter-end]")) this.filterFor(target).end = target.value;
       else if (target.matches("[data-sac-limit]")) this.state.limit = target.value;
       else if (target.matches("[data-sac-offset]")) this.state.offset = target.value;
-      else if (target.matches("[data-sac-timezone]")) this.state.timezone = target.value;
+      else if (target.matches("[data-sac-timezone]")) { this.state.timezone = target.value; this.renderTimezone(); }
       else return;
       this.syncRequest(true);
     }
@@ -8749,6 +8764,8 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     clearQueryResult() {
+      this.resolvedTimezone = null;
+      this.renderTimezone();
       setNestedRefusal(this.root.querySelector("[data-sac-response-status]"), null);
       const fingerprint = this.root.querySelector("[data-sac-response-fingerprint]"); if (fingerprint) {fingerprint.hidden = true; fingerprint.textContent = "";}
       const clock = this.root.querySelector("[data-sac-response-as-of]"); if (clock) {clock.hidden = true; clock.textContent = "";}
@@ -8795,6 +8812,12 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     renderResponse(payload) {
+      this.resolvedTimezone = null;
+      if (payload?.ok === true && typeof payload.meta?.timezone === "string") {
+        try { this.resolvedTimezone = global.SelectoCanonicalClient.assertTimezone(payload.meta.timezone); }
+        catch { /* Ignore malformed optional display metadata. */ }
+      }
+      this.renderTimezone();
       this.resolvedAsOf = null;
       const echoed = payload?.ok === true && payload?.meta?.as_of;
       const resolved = payload?.meta?.as_of_date;

@@ -54,6 +54,21 @@ function spa(view, state, filters = {conjunction: "and", items: []}, page = {num
 }
 const col = (id, type, role, extra = {}) => ({id, label: id, type, encoding: type === "decimal" ? "decimal-string" : type === "string" ? "string" : "json", nullable: true, role, ...extra});
 
+test("Explorer preserves an omitted zone and checks explicit zones against utc-only capabilities", () => {
+  for (const timezones of ["iana", "utc"]) {
+    const doc = features({overrides: {timezones}});
+    doc.fields = [...doc.fields, {...base, id:"created", path:"created", label:"Created", type:"utc_datetime", encoding:"string", operators:numeric, aggregates:["count"], group_formats:["day"]}];
+    const request = spa("aggregate", {groupBy:["source.created"], groupConfigs:{"source.created":{groupFormat:"day"}}});
+    const query = planExplorerV1Query(request, doc).query;
+    assert.equal(Object.hasOwn(query, "timezone"), false);
+    request.presentation = {timezone:"UTC"};
+    assert.equal(planExplorerV1Query(request, doc).query.timezone, "UTC");
+    request.presentation.timezone = "America/Los_Angeles";
+    if (timezones === "utc") assert.throws(() => planExplorerV1Query(request, doc), /UTC only/);
+    else assert.equal(planExplorerV1Query(request, doc).query.timezone, "America/Los_Angeles");
+  }
+});
+
 test("explorer.v1 descriptor advertises views, grid, export and field capabilities from supports", async () => {
   const {fetch} = host({answer: () => {throw new Error("no query");}});
   const adapter = adapterFor(fetch);

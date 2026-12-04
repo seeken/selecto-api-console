@@ -217,5 +217,9 @@ client; query translation, saved/private snapshots and state URLs retain the
 exact string. `AsOf` and `AsOfToken` types are re-exported. Check the host's
 OpenAPI `as_of` enum before sending a nested token; Explorer/Aggregates
 advertise tokens in `supports.as_of_tokens` with `supports.as_of: true`.
-Resolution belongs to the host's trusted clock in the query timezone; clients
-preserve the token and can display the response's `meta.as_of_date`.
+Resolution belongs to the host in the effective query timezone: an omitted
+zone uses the host default or database session zone. A configured clock still
+pins today; otherwise a zone sampled from the database uses its current date.
+Clients preserve the token and can display the response's `meta.as_of_date`
+and `meta.timezone`. The first nested browser mode still sends explicit UTC
+and refuses chooser imports that omit it.

@@ -24,7 +24,7 @@ class Node {
   focus(){globalThis.document.activeElement=this;}
 }
 function instance(remote=false, options={}) {
-  const nodes = Object.fromEntries(['request','run','run-label','cancel-query','edited','query-path','curl','response-status','response-as-of','empty-response','response-json','result-head','result-body','page-info'].map(key=>[`[data-sac-${key}]`,new Node()]));
+  const nodes = Object.fromEntries(['request','run','run-label','cancel-query','edited','query-path','curl','response-status','response-as-of','empty-response','response-json','result-head','result-body','page-info','timezone','timezone-summary'].map(key=>[`[data-sac-${key}]`,new Node()]));
   const x = new api.APIConsole({dataset:{apiBase:'/api/items'},querySelector:selector=>nodes[selector],querySelectorAll:()=>[]},options);
   x.nodes=nodes;x.openapi=openapi(remote);x.domain={source:{fields:['id','due'],columns:{id:{type:'integer'},due:{type:'date'}}}};
   x.fields=api.collectFields(x.domain);x.fieldMap=new Map(x.fields.map(f=>[f.path,f]));x.filterFields=x.fields;x.filterFieldMap=x.fieldMap;
@@ -127,6 +127,44 @@ test('response clock reads only the success envelope meta.as_of and clears on an
   x.renderResponse({ok:true,meta:{as_of:'2026-01-15'},data:{columns:[],rows:[]}});assert.equal(clock.textContent,'As of 2026-01-15');assert.equal(clock.hidden,false);
   x.renderResponse({ok:true,data:{as_of:'wrong',columns:[],rows:[]}});assert.equal(clock.hidden,true);assert.equal(clock.textContent,'');
 }));
+
+test('empty timezone shows only the last successful effective zone and never fills the request',()=>withDOM(()=>{
+  const x=instance(),summary=x.nodes['[data-sac-timezone-summary]'],input=x.nodes['[data-sac-timezone]'];
+  input.dataset.sacTimezone='';
+  const response=timezone=>({ok:true,meta:{timezone},data:{columns:[],rows:[]}});
+  x.renderResponse(response('America/Los_Angeles'));
+  assert.equal(summary.hidden,false);assert.equal(summary.textContent,'Using America/Los_Angeles');
+  assert.equal(x.state.timezone,'');assert.equal(input.value,'');assert.equal(Object.hasOwn(x.buildPayload(),'timezone'),false);
+  input.value='UTC';x.onInput({target:input});assert.equal(summary.hidden,true);assert.equal(summary.textContent,'');
+  assert.equal(JSON.parse(x.nodes['[data-sac-request]'].value).timezone,'UTC');
+  input.value='  ';x.onInput({target:input});assert.equal(summary.hidden,false);
+  assert.equal(Object.hasOwn(JSON.parse(x.nodes['[data-sac-request]'].value),'timezone'),false);
+  x.clearQueryResult();assert.equal(summary.hidden,true);assert.equal(summary.textContent,'');
+  for(const payload of [response('UTC'),response('Asia/Tokyo')]) {
+    x.renderResponse(payload);assert.equal(summary.hidden,false);assert.equal(summary.textContent,`Using ${payload.meta.timezone}`);
+  }
+  for(const payload of [response(undefined),response(''),response('unknown/zone'),response(3),{ok:false,meta:{timezone:'UTC'},error:{message:'failed'}},{ok:true,data:{timezone:'UTC',columns:[],rows:[]}}]) {
+    x.renderResponse(response('America/Los_Angeles'));x.renderResponse(payload);
+    assert.equal(summary.hidden,true);assert.equal(summary.textContent,'');
+  }
+}));
+
+test('flat imports, saved drafts, request links and cURL keep omitted and explicit zones distinct',()=>{
+  const previous=globalThis.window;globalThis.window={location:{origin:'https://example.test'}};
+  try {
+    for(const remote of [false,true])for(const timezone of [undefined,'UTC','America/Los_Angeles']) {
+      const x=instance(remote),query={select:['id'],...(timezone===undefined?{}:{timezone})};
+      const payload=remote?{format:'selecto.remote-query',format_version:1,domain:{fingerprint:'fp'},query}:query;
+      const linked=api.requestPayloadFromLocation({hash:`#request=${encodeURIComponent(JSON.stringify(payload))}`});
+      x.state.timezone='Asia/Tokyo';x.loadPayloadIntoChooser(linked);x.syncRequest(true);x.retainProfileDraft();
+      const saved=JSON.parse(x.profileDrafts.flat.raw),savedQuery=remote?saved.query:saved;
+      assert.equal(savedQuery.timezone,timezone);assert.equal(Object.hasOwn(savedQuery,'timezone'),timezone!==undefined);
+      assert.equal(x.profileDrafts.flat.state.timezone,timezone||'');
+      const curl=x.curlCommand(x.queryPath,x.profileDrafts.flat.raw);
+      if(timezone===undefined)assert.doesNotMatch(curl,/"timezone"/);else assert.ok(curl.includes(`"timezone": "${timezone}"`));
+    }
+  } finally {globalThis.window=previous;}
+});
 
 
 test('input events update the generated cURL body and Today clears the control',()=>withDOM(()=>{
@@ -264,7 +302,9 @@ test('advertised quick picks preserve tokens in bare/enveloped requests, drafts,
 test('token capability belongs to the selected route and profile; partial and older hosts use fixed dates',()=>withDOM(()=>{
   const x=instance(true,{now:()=>new Date(2026,11,4)}),slot=new Node();advertiseTokens(x,['yesterday']);
   assert.deepEqual(x.asOfTokens('flat'),['yesterday']);assert.deepEqual(x.asOfTokens('root'),[]);
-  x.renderAsOf(slot,'flat');click(x,slot,'[data-sac-as-of-quick-pick="yesterday"]');assert.equal(x.state.asOf,'yesterday');
+  x.renderAsOf(slot,'flat');
+  assert.match(slot.children[0].children.at(-1).textContent,/host default or database zone when empty/);
+  click(x,slot,'[data-sac-as-of-quick-pick="yesterday"]');assert.equal(x.state.asOf,'yesterday');
   click(x,slot,'[data-sac-as-of-quick-pick="week"]');assert.equal(x.state.asOf,'2026-11-29');
   assert.match(slot.children[0].children.at(-1).textContent,/fixed date/);
   x.openapi=openapi(true);assert.throws(()=>x.loadPayloadIntoChooser({format:'selecto.remote-query',format_version:1,domain:{fingerprint:'fp'},query:{select:['id'],as_of:'yesterday'}}),/does not publish this as_of token/);
@@ -349,11 +389,11 @@ test('saved token runs preserve host dates across midnight and process timezones
   const previousDocument=globalThis.document,previousFetch=globalThis.fetch,previousTZ=process.env.TZ;
   globalThis.document={createElement:tag=>new Node(tag)};
   try {
-    for(const timezone of ['UTC','Pacific/Kiritimati']) {
+    for(const timezone of ['UTC','Pacific/Kiritimati']) for(const requestedZone of ['', 'UTC']) {
       process.env.TZ=timezone;
       let browserClockCalls=0,instant='1994-12-31T12:00:00Z';
       const x=instance(false,{now:()=>{browserClockCalls++;return new Date(instant);}}),slot=new Node();
-      advertiseTokens(x);x.setStatus=()=>{};x.state.timezone='UTC';attachClockSlots(x,slot);
+      advertiseTokens(x);x.setStatus=()=>{};x.state.timezone=requestedZone;attachClockSlots(x,slot);
       x.renderAsOf(slot,'flat');click(x,slot,'[data-sac-as-of-quick-pick="yesterday"]');
       const saved=x.nodes['[data-sac-request]'].value,requests=[];
       // These are supplied host responses, not a client-side token resolver.
@@ -361,14 +401,18 @@ test('saved token runs preserve host dates across midnight and process timezones
         instant=clock;
         globalThis.fetch=async(_path,init)=>{
           requests.push(JSON.parse(init.body));
-          return Response.json({ok:true,meta:{as_of:'yesterday',as_of_date:date},data:{columns:[],rows:[]}});
+          return Response.json({ok:true,meta:{as_of:'yesterday',as_of_date:date,timezone:requestedZone||'America/Los_Angeles'},data:{columns:[],rows:[]}});
         };
         await x.run();assert.equal(x.state.response.ok,true);
         assert.equal(part(slot,'date').value,`Yesterday (${date})`,timezone);
         assert.equal(x.nodes['[data-sac-request]'].value,saved);
+        const summary=x.nodes['[data-sac-timezone-summary]'];
+        assert.equal(summary.hidden,Boolean(requestedZone));
+        assert.equal(summary.textContent,requestedZone?'':'Using America/Los_Angeles');
       }
       assert.deepEqual(requests.map(q=>q.as_of),['yesterday','yesterday']);
-      assert.deepEqual(requests.map(q=>q.timezone),['UTC','UTC']);assert.equal(browserClockCalls,0);
+      assert.deepEqual(requests.map(q=>q.timezone),[requestedZone||undefined,requestedZone||undefined]);
+      assert.ok(requests.every(q=>Object.hasOwn(q,'timezone')===Boolean(requestedZone)));assert.equal(browserClockCalls,0);
     }
   } finally {
     globalThis.document=previousDocument;globalThis.fetch=previousFetch;

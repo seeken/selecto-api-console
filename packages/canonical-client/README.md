@@ -89,7 +89,11 @@ returns the download's bytes, media type and attachment filename.
 `AsOf` also permits ISO strings. Builders preserve the exact value without
 reading a clock. Check the request's OpenAPI `as_of` enum or Explorer
 `supports.as_of_tokens` (requires `supports.as_of: true`) before sending tokens.
-The host resolves once per request in the query timezone (UTC by default),
-using Monday-start weeks. Success metadata echoes the token in `meta.as_of`
-and the resolved calendar date in `meta.as_of_date`; nested validation admits
-this metadata. ISO dates and timestamps keep their existing validation.
+The host resolves once per request in the effective query timezone, using
+Monday-start weeks. An omitted `timezone` uses the host default or database
+session zone. A configured host clock still pins today; otherwise a zone
+sampled from the database uses its current date. Clients preserve omission
+separately from explicit `"UTC"`. Success metadata echoes the token in
+`meta.as_of` and the resolved calendar date in `meta.as_of_date`; nested
+validation admits this metadata and the effective `meta.timezone` echo. ISO
+dates and timestamps keep their existing validation.

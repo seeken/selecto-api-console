@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 0.6.0
+
+- Preserve omitted timezones separately from explicit UTC in aggregate handoffs; require explicit UTC in nested chooser imports. Explain the database zone default, show `meta.timezone` beside an empty timezone field after a run, and update As of quick-pick guidance.
+- Admit nested `meta.timezone` echoes and expose effective-zone metadata in shared client declarations.
+
 - Keep As of quick picks symbolic on hosts advertising the five read-clock tokens. Preserve tokens in requests, drafts, private state, copied JSON/cURL and request links; restore imported picks and show host-resolved dates after runs. Older hosts retain browser-resolved fixed dates with an explanatory label.
 - Extend shared client validation and declarations for symbolic read clocks and nested `meta.as_of_date`; validate Explorer token advertisements.
 - Refresh every clock control after a response so the visible POST date shows the host-resolved date when a hidden resource control precedes it.

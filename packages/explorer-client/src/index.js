@@ -675,8 +675,8 @@ function planExplorerV1(request, features, options) {
   if (!Number.isSafeInteger(request.page.number) || request.page.number < 1) refuse("request.page.number", "expected a page number of at least 1", "invalid_query");
   if (!Number.isSafeInteger(request.page.size) || request.page.size < 1) refuse("request.page.size", "expected a page size of at least 1", "invalid_query");
   const pageLimit = request.page.size, pageOffset = (request.page.number - 1) * request.page.size;
-  const zone = query.timezone ?? "UTC";
-  const instant = (target, path) => { if (target.type === "utc_datetime" && supports.timezones === "utc" && zone !== "UTC") refuse(path, "this host converts instants to UTC only"); };
+  // Omitted zones stay host-resolved; utc-only hosts resolve them to UTC.
+  const instant = (target, path) => { if (target.type === "utc_datetime" && supports.timezones === "utc" && query.timezone !== undefined && query.timezone !== "UTC") refuse(path, "this host converts instants to UTC only"); };
 
   let grid = false, rollup = false, groupIds = [], aggregateIds = [];
   if (view === "detail") {

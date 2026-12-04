@@ -66,6 +66,16 @@ test('nested raw Run retains all original valid bytes and validates typed respon
   assert.equal(x.console.nestedResult.columns[1].nestedFields[1].encoding,'decimal-string');assert.equal(x.console.nestedResult.rows[0]['opaque/amount'],'12.500000');assert.equal(x.console.nestedResult.metadata.canonical.completeChildren,true);
 });
 
+test('nested chooser import refuses omitted timezone without replacing the current explicit UTC intent',async()=>{
+  const x=await instance(),before=structuredClone(x.console.nestedState);
+  const request=c.buildNestedDetailRequest('fp',x.query,{features:x.features,context:c.nestedDetailContext(x.features)});
+  delete request.query.timezone;
+  assert.throws(()=>x.console.loadNestedPayload(request),/requires explicit timezone UTC/);
+  assert.deepEqual(x.console.nestedState,before);
+  request.query.timezone='UTC';x.console.loadNestedPayload(request);
+  assert.equal(x.console.buildPayload().query.timezone,'UTC');
+});
+
 test('nested manual malformed, duplicate, numeric and unsupported request controls emit no POST',async()=>{
   for(const mutate of [raw=>raw.replace('"format_version": 1','"format_version": 1,"format_version": 1'),raw=>raw.replace('"limit": 25','"limit": 25e0'),raw=>raw.replace('"limit": 25','"limit": 25.0'),raw=>raw.replace('"select": [','"where": {}, "select": ['),raw=>raw.replace('"fp"','"other"'),()=>'{']) {
     const x=await instance();let posts=0;x.console.canonicalClient={queryNestedDetailText(){posts++;}};const raw=mutate(x.nodes['[data-sac-request]'].value);x.nodes['[data-sac-request]'].value=raw;x.console.state.rawDirty=true;

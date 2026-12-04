@@ -145,6 +145,33 @@ test('all additional query options use the closed contract and survive unrelated
   const empty=withQuery({rollup:false,cube:false,complete:false,count:'none',timezone:'UTC',filters:[],order_by:[],segments:[],parameters:{},export:null});assert.equal(load(x,empty),true);assert.deepEqual(equivalent(exported(x)),equivalent(empty));
 }));
 
+test('aggregate UTC is distinct from omission through imports, edits, drafts, copies and links',()=>withDOM(async()=>{
+  const x=await imported();
+  assert.notEqual(x.console.aggregateEquivalentQuery({select:['region']}),x.console.aggregateEquivalentQuery({select:['region'],timezone:'UTC'}));
+  for(const timezone of [undefined,'UTC','America/Los_Angeles']) {
+    const payload=withQuery({});if(timezone===undefined)delete payload.query.timezone;else payload.query.timezone=timezone;
+    assert.equal(load(x,payload),true);rename(x,0,'zone_rows');
+    const expected=exported(x);assert.equal(Object.hasOwn(expected.query,'timezone'),timezone!==undefined);assert.equal(expected.query.timezone,timezone);
+    await x.choose('flat');await x.choose('aggregate');assert.deepEqual(exported(x),expected);
+    let copied;x.console.copy=async text=>{copied=text;};x.console.onClick({target:x.node('copy-request')});assert.deepEqual(JSON.parse(copied),expected);
+    await x.console.copyRequestLink(x.node('copy-link'));
+    const restored=JSON.parse(new URLSearchParams(new URL(copied).hash.slice(1)).get('request'));
+    assert.deepEqual(restored,expected);assert.equal(load(x,restored),true);
+  }
+}));
+
+test('timezone control explains the database default and shows the effective zone after a run',()=>withDOM(async()=>{
+  const x=await instance(),input=x.node('timezone'),summary=x.node('timezone-summary');
+  assert.equal(input.placeholder,'Database zone');assert.equal(summary.hidden,true);
+  assert.match(x.root.textContent,/Empty uses the host default or database zone/);
+  global.fetch=async(_path,init)=>{
+    assert.equal(Object.hasOwn(JSON.parse(init.body),'timezone'),false);
+    return Response.json({ok:true,meta:{timezone:'America/Los_Angeles'},data:{columns:[],rows:[]}});
+  };
+  await x.console.run();assert.equal(summary.hidden,false);assert.equal(summary.textContent,'Using America/Los_Angeles');
+  assert.equal(input.value,'');assert.equal(Object.hasOwn(exported(x),'timezone'),false);
+}));
+
 test('invalid and unknown query, envelope and selection members still refuse atomically with the existing messages',()=>withDOM(async()=>{
   const x=await imported();
   for(const changes of [{unknown:1},{row_format:'records'},{timezone:'unknown/zone'},{count:'approximate'},{complete:'true'},{segments:'open'},{segments:['unpublished']},{parameters:[]},{rollup:'yes'},{cube:1},{export:{all_rows:false}},{export:{all_rows:true,shape:'chart'}},{export:{all_rows:true,extra:true}},{complete:true},{offset:-1},{offset:'0'},{limit:null}]) reject(x,withQuery(changes),/Unsupported aggregate chooser properties/);
