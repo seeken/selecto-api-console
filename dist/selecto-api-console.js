@@ -2751,17 +2751,21 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       !a ? -1 : !b ? 1 : left.label.localeCompare(right.label));
   }
 
-  function pickTone(path) {
-    let hash = 2166136261;
-    for (const character of String(path || "")) {
-      hash = Math.imul(hash ^ character.charCodeAt(0), 16777619);
+  const PICK_TONE_COUNT = 8;
+
+  // Tones follow pick order: the nth distinct field gets tone n, so neighbours
+  // never share a colour and no colour repeats until all eight are in use. A
+  // field picked twice keeps one tone, shared with its available-list entry.
+  function pickTones(paths) {
+    const tones = new Map();
+    for (const path of paths || []) {
+      if (path && !tones.has(path)) tones.set(path, tones.size % PICK_TONE_COUNT);
     }
-    hash ^= hash >>> 16;
-    return (hash >>> 0) % 8;
+    return tones;
   }
 
-  function markPicked(node, path) {
-    node.classList.add("sac-is-picked", `sac-pick-tone-${pickTone(path)}`);
+  function markPicked(node, path, tones) {
+    node.classList.add("sac-is-picked", `sac-pick-tone-${tones.get(path) ?? 0}`);
   }
 
   function fieldSignature(field) {
@@ -4611,10 +4615,11 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         ));
         return;
       }
+      const tones = pickTones(this.state.selectedFields.map((selection) => selection.field));
       this.state.selectedFields.forEach((selection, index) => {
         const path = selection.field;
         const field = this.fieldMap.get(path) || {path, label: path, type: "field"};
-        const {row, copy, actions} = this.selectedFieldChip(field);
+        const {row, copy, actions} = this.selectedFieldChip(field, tones);
         row.dataset.field = path;
         row.dataset.selectionId = selection.id;
         const configured = [selection.alias && `as ${selection.alias}`, selection.format].filter(Boolean).join(" · ");
@@ -4642,9 +4647,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       });
     }
 
-    selectedFieldChip(field) {
+    selectedFieldChip(field, tones) {
       const row = element("div", "sac-selected-field");
-      markPicked(row, field.path || field.id);
+      markPicked(row, field.path || field.id, tones);
       const handle = element("span", "sac-drag", "⋮⋮");
       handle.setAttribute("aria-hidden", "true");
       const copy = element("div", "sac-selected-copy");
@@ -4714,7 +4719,8 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       const container = this.root.querySelector(`[data-sac-${search === "filter" ? "filter-field" : search}-list]`);
       const selected = new Set(kind === "group" ? this.aggregateState.groupBy : kind === "measure" ? [] : kind === "field"
         ? this.state.selectedFields.map((selection) => selection.field)
-        : (aggregate ? this.aggregateState.filters : this.state.filters).map((filter) => filter.field));
+        : (aggregate ? this.aggregateState.filters.filter((filter) => !filter.retained) : this.state.filters).map((filter) => filter.field));
+      const tones = pickTones(selected);
       if (!this.availableSearch[kind]) container.querySelectorAll("[data-sac-available-group]").forEach((group) => {
         this.availableGroupOpen[kind].set(group.dataset.sacAvailableGroup, group.open);
       });
@@ -4750,7 +4756,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           else if (kind === "field") button.dataset.sacAddField = field.path;
           else button.dataset.sacAddFilter = field.path;
           if (selected.has(field.path)) {
-            markPicked(button, field.path);
+            markPicked(button, field.path, tones);
             button.setAttribute("aria-label", kind === "group" ? `${field.label} already grouped` : `Add another ${field.label} ${kind === "field" ? "column" : "filter"}`);
           }
           const copy = element("span");
@@ -4848,11 +4854,12 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
 
     renderFilters(container = this.root.querySelector("[data-sac-filters]"), filters = this.state.filters, profile = "flat") {
       container.replaceChildren();
+      const tones = pickTones(filters.map((filter) => filter.field));
       filters.forEach((filter) => {
         const field = this.queryFilterFields(profile).find(f => f.path === filter.field);
         if (!field) return;
         const row = element("article", "sac-filter-row");
-        markPicked(row, field.path);
+        markPicked(row, field.path, tones);
         row.dataset.filterId = filter.id;
         row.dataset.filterProfile = profile;
         const heading = element("div", "sac-filter-heading");
@@ -8338,9 +8345,11 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         const container = this.root.querySelector(`[data-sac-${kind}-chips]`); container.replaceChildren();
         const items = kind === "group" ? state.groupBy : state.aggregates;
         if (!items.length) container.append(element("p", "sac-muted", kind === "group" ? "No groups; measures summarise all rows." : "Choose at least one measure."));
+        const fieldsOf = items.map(item => kind === "group" ? this.aggregateSelectedGroupFields().find(f => f.id === item) || {id:item,label:item} : {path:item.field || "rows",label:this.aggregateMeasureLabel(item),type:item.fn});
+        const tones = pickTones(fieldsOf.map(field => field.path || field.id));
         items.forEach((item, index) => {
-          const field = kind === "group" ? this.aggregateSelectedGroupFields().find(f => f.id === item) || {id:item,label:item} : {path:item.field || "rows",label:this.aggregateMeasureLabel(item),type:item.fn};
-          const {row, copy, actions} = this.selectedFieldChip(field);
+          const field = fieldsOf[index];
+          const {row, copy, actions} = this.selectedFieldChip(field, tones);
           row.dataset.aggregateChip = kind;
           if (kind === "measure" && item.retained?.ignore_nulls) copy.append(element("small", "sac-field-config-summary", `Nulls: ${item.retained.ignore_nulls}`));
           if (kind === "measure" && item.retained?.buckets) copy.append(element("small", "sac-field-config-summary", `Buckets: ${item.retained.buckets.kind} (kept in JSON)`));
@@ -8924,7 +8933,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     usableAggregateFeatures,
     collectFilterFields,
     fieldSignature,
-    pickTone,
+    pickTones,
     operatorsForField,
     compareSemanticFields,
     discoverQueryResponseFormats,

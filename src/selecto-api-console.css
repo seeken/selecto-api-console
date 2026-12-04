@@ -397,10 +397,10 @@ code, pre, textarea.sac-request-editor {
 .sac-pick-tone-1 { --sac-pick-accent: #d89149; }
 .sac-pick-tone-2 { --sac-pick-accent: #809c46; }
 .sac-pick-tone-3 { --sac-pick-accent: #a980c5; }
-.sac-pick-tone-4 { --sac-pick-accent: #d36d86; }
+.sac-pick-tone-4 { --sac-pick-accent: #cf5a4c; }
 .sac-pick-tone-5 { --sac-pick-accent: #47a99f; }
-.sac-pick-tone-6 { --sac-pick-accent: #c29042; }
-.sac-pick-tone-7 { --sac-pick-accent: #6990cb; }
+.sac-pick-tone-6 { --sac-pick-accent: #d36d9e; }
+.sac-pick-tone-7 { --sac-pick-accent: #c9a227; }
 
 .sac-selected-field.sac-is-picked,
 .sac-filter-row.sac-is-picked,

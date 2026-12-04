@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Colour picked fields, groups, measures and filters by pick order instead of by a hash of the field name, so neighbouring picks never share a colour and no colour repeats until all eight are in use. The palette now has eight distinct hues (red and gold replace a second blue and a second orange).
+
 - Add opt-in Playwright smoke checks against synthetic Perl, Go, Elixir, and TypeScript canonical hosts, with per-check results, request evidence, and failure screenshots.
 - Withhold hidden and redacted fields from chooser roles; discover temporal operators in inline OpenAPI schemas and canonical manifest capabilities; accept imported ascending sorts without an explicit direction and canonical manifests served only at the base path.
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The eight `sc-pick-tone-*` accents are now distinct hues (red and gold replace a second blue and a second orange). Hosts should assign tones by pick order (the nth distinct picked field gets tone n mod 8), so neighbours never share a colour.
 - Require Node.js 22 or later (was 18) for the package tooling.
 - Action result selectors use `sc-action-built-record` and its related classes;
   identifier suffix styling uses `selecto-reference-suffix`. Hosts using these

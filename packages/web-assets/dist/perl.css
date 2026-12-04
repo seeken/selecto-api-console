@@ -243,10 +243,10 @@ a { color: inherit; }
 .sc-pick-tone-1 { --sc-pick-accent: #d89149; }
 .sc-pick-tone-2 { --sc-pick-accent: #809c46; }
 .sc-pick-tone-3 { --sc-pick-accent: #a980c5; }
-.sc-pick-tone-4 { --sc-pick-accent: #d36d86; }
+.sc-pick-tone-4 { --sc-pick-accent: #cf5a4c; }
 .sc-pick-tone-5 { --sc-pick-accent: #47a99f; }
-.sc-pick-tone-6 { --sc-pick-accent: #c29042; }
-.sc-pick-tone-7 { --sc-pick-accent: #6990cb; }
+.sc-pick-tone-6 { --sc-pick-accent: #d36d9e; }
+.sc-pick-tone-7 { --sc-pick-accent: #c9a227; }
 .sc-picker-choice.sc-is-picked,
 .sc-picker-set-item.sc-is-picked,
 .sc-filter-set-item.sc-is-picked {

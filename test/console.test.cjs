@@ -79,8 +79,10 @@ test("source groups keep descriptive names while hiding incidental IDs from colu
 });
 
 test("selected picker tones match repeated columns and filters remain addable", () => {
-  assert.equal(api.pickTone("bill_to.party_name"), api.pickTone("bill_to.party_name"));
-  assert.ok(api.pickTone("bill_to.party_name") >= 0 && api.pickTone("bill_to.party_name") < 8);
+  const tones = api.pickTones(["film.title", "film.release_year", "film.title", "film.length", "", null]);
+  assert.deepEqual([...tones], [["film.title", 0], ["film.release_year", 1], ["film.length", 2]]);
+  const many = api.pickTones(Array.from({length: 10}, (_, index) => `field_${index}`));
+  assert.deepEqual([...many.values()], [0, 1, 2, 3, 4, 5, 6, 7, 0, 1], "no tone repeats until all eight are used");
   const consoleInstance = new api.APIConsole({dataset: {}});
   const field = {path: "bill_to.party_name", label: "Bill To: Party Name", type: "string"};
   consoleInstance.filterFields = [field];
