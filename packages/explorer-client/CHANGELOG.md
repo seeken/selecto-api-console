@@ -5,7 +5,7 @@
 First public beta release. `@selecto/explorer-client` is a framework-neutral adapter
 that connects Selecto web explorers to canonical domain APIs. It ships as ESM
 with TypeScript declarations, licensed MIT, and depends on
-`@selecto/canonical-client` `^0.6.0` for transport and exact wire validation.
+`@selecto/canonical-client` `^0.6.0` for transport and exact wire validation. Requires Node.js 22 or later.
 
 - `createCanonicalHostAdapter` provides one shared host adapter
   (`listDomains`, `getDomain`, `execute`, `export`) for every framework

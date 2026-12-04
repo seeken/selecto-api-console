@@ -42,6 +42,6 @@
     "pack:check": "npm run test && npm pack --dry-run"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   }
 }

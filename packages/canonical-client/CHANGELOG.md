@@ -4,7 +4,7 @@
 
 First public beta release. `@selecto/canonical-client` is a dependency-free ESM
 client for Selecto canonical domain APIs, with TypeScript declarations,
-licensed MIT.
+licensed MIT. Requires Node.js 22 or later.
 
 - Discovery: reads the domain catalog, manifest, complete domain and profile
   metadata from safe same-origin routes. Requests are bound to the published

@@ -37,7 +37,7 @@
     "smoke:runtimes": "npm run build:all && node scripts/smoke-runtimes.mjs"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "devDependencies": {
     "playwright": "1.61.1"

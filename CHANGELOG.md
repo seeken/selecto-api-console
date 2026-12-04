@@ -29,5 +29,6 @@
 
 ## Client packages 0.6.0 - 2026-12-14
 
+- Require Node.js 22 or later (was 18) in the console and all three packages; Node 18 and 20 are end-of-life.
 - Publish `@selecto/canonical-client` and `@selecto/explorer-client` at 0.6.0 with public package metadata, declarations, and package changelogs. Explorer depends on canonical `^0.6.0`.
 - License `@selecto/explorer-client` and `@selecto/canonical-client` under MIT (was Artistic-2.0), matching the MIT single-page apps that bundle them. The root console and `@selecto/web-assets` stay Artistic-2.0.

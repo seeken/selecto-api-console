@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Require Node.js 22 or later (was 18) for the package tooling.
 - Action result selectors use `sc-action-built-record` and its related classes;
   identifier suffix styling uses `selecto-reference-suffix`. Hosts using these
   styles must update their markup when refreshing the assets.
