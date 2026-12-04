@@ -7,7 +7,7 @@ AbortSignals, and validates exact scalar types and result shapes. It does not
 authorize fields or decide host query policy.
 
 ```sh
-npm install @selecto/canonical-client
+npm install @selecto/canonical-client@0.6.0
 ```
 
 ```js

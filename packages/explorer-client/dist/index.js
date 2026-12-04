@@ -187,7 +187,7 @@ export function toCanonicalQuery(request, metadata) {
   if (state.preventDenormalization !== undefined && state.preventDenormalization !== true) refuse("request.state.preventDenormalization", "denormalization is unavailable");
   if (state.rowClickAction && state.rowClickAction !== "__default_modal__") refuse("request.state.rowClickAction", "configured row actions are unavailable");
   if (state.columns !== undefined && !isEmpty(state.columns)) refuse("request.state.columns", "repeated/formatted columns require a richer profile");
-  // Display alias/format are client-only presentation (PHASE0 R08, R09, R36);
+  // Display alias/format are client-only presentation;
   // anything that changes query semantics (group formats, buckets) is refused.
   for (const key of ["fieldConfigs", "groupConfigs"]) {
     if (state[key] === undefined) continue;

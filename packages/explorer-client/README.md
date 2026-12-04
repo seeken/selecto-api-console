@@ -6,7 +6,7 @@ version 1 descriptor. It uses `@selecto/canonical-client` for all HTTP transport
 and exact wire validation. Neither package depends on a UI framework.
 
 ```sh
-npm install @selecto/explorer-client
+npm install @selecto/explorer-client@0.6.0
 ```
 
 ```js
