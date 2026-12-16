@@ -54,7 +54,6 @@ export function assertExplorerRequestSupported(domain, request) {
   const state = request.state ?? {};
   if (state.preventDenormalization === false) requireFeature("detail.denormalization", "request.state.preventDenormalization");
   for (const [i, item] of (state.aggregates ?? []).entries()) if (item.ignoreNulls === true) requireFeature("aggregate.nulls_zero", `request.state.aggregates.${i}.ignoreNulls`);
-  if (state.graph?.measures?.length) requireFeature("graph.series_planning", "request.state.graph.measures");
   if (state.columns?.length) requireFeature("columns.occurrences", "request.state.columns");
   if (state.aggregateGrid) requireFeature("view.aggregate_grid", "request.state.aggregateGrid");
   if (request.view === "aggregate" && state.rollup === true) requireFeature("aggregate.rollup", "request.state.rollup");
@@ -72,7 +71,7 @@ export function assertExplorerRequestSupported(domain, request) {
     if (config.groupFormat) requireFeature(config.groupFormat.includes("bucket") ? "group.buckets" : "group.formats", `request.state.groupConfigs.${id}`);
   }
   for (const [i, measure] of (state.graph?.measures ?? []).entries()) {
-    if (measure.transform && measure.transform.type !== "none") requireFeature("graph.series_planning", `request.state.graph.measures.${i}.transform`);
+    if (measure?.transform && measure.transform.type !== "none") requireFeature("graph.series_planning", `request.state.graph.measures.${i}.transform`);
   }
   return request;
 }
@@ -411,6 +410,276 @@ const explorerGroupFormatIds = new Set(["day", "day_hour", "week", "month", "qua
 const explorerBucketFormats = {buckets: "numeric", age_buckets: "elapsed_days", custom_buckets: "relative_days", year_buckets: "year"};
 const explorerBucketAggregates = {buckets: "numeric", age_buckets: "elapsed_days"};
 const explorerServiceLabels = [["saved_views", "Saved views"], ["actions", "Actions"], ["canned_pages", "Canned pages"], ["record_editors", "Record editors"], ["row_refresh", "Row refresh"], ["diagnostics", "SQL debug"], ["localization", "Localized descriptors"]];
+const explorerGraphChartTypes = new Set(["bar", "horizontal_bar", "stacked_bar", "line", "area", "pie", "doughnut", "scatter", "dumbbell"]);
+const explorerGraphMeasureChartTypes = new Set(["auto", "bar", "line", "area", "tail"]);
+const explorerGraphAxisScales = new Set(["linear", "log"]);
+const explorerGraphHexColor = /^#[0-9a-f]{6}$/i;
+
+function hasAdditiveGraphV1(graph) {
+  if (!graph || typeof graph !== "object" || Array.isArray(graph)) return false;
+  if (graph.chartType === "dumbbell") return true;
+  if (graph.valueScale !== undefined || graph.xScale !== undefined || graph.showValues !== undefined) return true;
+  if (graph.relativeMultiplier !== undefined && graph.relativeMultiplier !== null) return true;
+  if (graph.colorBy !== undefined || graph.patternBy !== undefined || graph.colorPalette !== undefined) return true;
+  if (graph.referenceLines !== undefined) return true;
+  if (graph.measures !== undefined) {
+    if (!Array.isArray(graph.measures)) return true;
+    if (graph.measures.some((measure) => measure && typeof measure === "object" && (
+      measure.chartType !== undefined || measure.axis !== undefined || measure.stack !== undefined || measure.color !== undefined || measure.seriesId !== undefined
+    ))) return true;
+  }
+  return false;
+}
+
+function validateExplorerV1Graph(graph, groupIds, measureCount) {
+  record(graph, "request.state.graph");
+  const chartType = graph.chartType ?? "bar";
+  if (typeof chartType !== "string" || !explorerGraphChartTypes.has(chartType)) refuse("request.state.graph.chartType", "unsupported chart type", "invalid_query");
+  if (graph.showTable !== undefined && typeof graph.showTable !== "boolean") refuse("request.state.graph.showTable", "expected a boolean", "invalid_query");
+  if (graph.valueScale !== undefined && (typeof graph.valueScale !== "string" || !explorerGraphAxisScales.has(graph.valueScale))) refuse("request.state.graph.valueScale", "valueScale must be linear or log", "invalid_query");
+  if (graph.xScale !== undefined && (typeof graph.xScale !== "string" || !explorerGraphAxisScales.has(graph.xScale))) refuse("request.state.graph.xScale", "xScale must be linear or log", "invalid_query");
+  if (graph.showValues !== undefined && typeof graph.showValues !== "boolean") refuse("request.state.graph.showValues", "showValues must be a boolean", "invalid_query");
+  if (graph.relativeMultiplier !== undefined && graph.relativeMultiplier !== null && graph.relativeMultiplier !== "min" && graph.relativeMultiplier !== "max") {
+    refuse("request.state.graph.relativeMultiplier", "relativeMultiplier must be min, max, or null", "invalid_query");
+  }
+  let seriesGroup;
+  if (graph.seriesGroup !== undefined) {
+    if (typeof graph.seriesGroup !== "string" || !groupIds.includes(graph.seriesGroup)) refuse("request.state.graph.seriesGroup", "seriesGroup must be listed in groupBy", "invalid_query");
+    seriesGroup = graph.seriesGroup;
+  }
+  let colorBy;
+  if (graph.colorBy !== undefined) {
+    if (typeof graph.colorBy !== "string" || !groupIds.includes(graph.colorBy)) refuse("request.state.graph.colorBy", "colorBy must be listed in groupBy", "invalid_query");
+    if (seriesGroup !== undefined && graph.colorBy === seriesGroup) refuse("request.state.graph.colorBy", "colorBy must not equal seriesGroup", "invalid_query");
+    colorBy = graph.colorBy;
+  }
+  let patternBy;
+  if (graph.patternBy !== undefined) {
+    if (typeof graph.patternBy !== "string" || !groupIds.includes(graph.patternBy)) refuse("request.state.graph.patternBy", "patternBy must be listed in groupBy", "invalid_query");
+    if (seriesGroup !== undefined && graph.patternBy === seriesGroup) refuse("request.state.graph.patternBy", "patternBy must not equal seriesGroup", "invalid_query");
+    patternBy = graph.patternBy;
+  }
+  let colorPalette;
+  if (graph.colorPalette !== undefined) {
+    const palette = record(graph.colorPalette, "request.state.graph.colorPalette");
+    const entries = Object.entries(palette);
+    if (entries.length > 64) refuse("request.state.graph.colorPalette", "colorPalette allows at most 64 entries", "invalid_query");
+    colorPalette = {};
+    for (const [key, value] of entries) {
+      if (!key.length || key.length > 80) refuse("request.state.graph.colorPalette", "colorPalette keys must be 1 to 80 characters", "invalid_query");
+      if (typeof value !== "string" || !explorerGraphHexColor.test(value)) refuse(`request.state.graph.colorPalette.${key}`, "colorPalette values must be #RRGGBB hex colors", "invalid_query");
+      colorPalette[key] = value;
+    }
+  }
+  let referenceLines;
+  if (graph.referenceLines !== undefined) {
+    if (!Array.isArray(graph.referenceLines)) refuse("request.state.graph.referenceLines", "expected an array", "invalid_query");
+    if (graph.referenceLines.length > 8) refuse("request.state.graph.referenceLines", "at most 8 reference lines are allowed", "invalid_query");
+    referenceLines = graph.referenceLines.map((line, i) => {
+      const path = `request.state.graph.referenceLines.${i}`;
+      keys(line, ["value", "label", "color", "axis"], path);
+      if (typeof line.value !== "number" || !Number.isFinite(line.value)) refuse(`${path}.value`, "reference line value must be a finite number", "invalid_query");
+      if (line.label !== undefined && (typeof line.label !== "string" || line.label.length > 128)) refuse(`${path}.label`, "reference line label must be a string up to 128 characters", "invalid_query");
+      if (line.axis !== undefined && line.axis !== "left" && line.axis !== "right") refuse(`${path}.axis`, "reference line axis must be left or right", "invalid_query");
+      if (line.color !== undefined && (typeof line.color !== "string" || !line.color.length || line.color.length > 64)) refuse(`${path}.color`, "reference line color must be a non-empty string", "invalid_query");
+      return {
+        value: line.value,
+        ...(line.label !== undefined ? {label: line.label} : {}),
+        ...(line.color !== undefined ? {color: line.color} : {}),
+        ...(line.axis !== undefined ? {axis: line.axis} : {}),
+      };
+    });
+  }
+  let measures = [];
+  if (graph.measures !== undefined) {
+    if (!Array.isArray(graph.measures)) refuse("request.state.graph.measures", "expected an array", "invalid_query");
+    if (graph.measures.length > measureCount) refuse("request.state.graph.measures", "graph measures cannot exceed selected aggregates", "invalid_query");
+    const seenIds = new Set();
+    measures = graph.measures.map((measure, i) => {
+      const path = `request.state.graph.measures.${i}`;
+      keys(measure, ["seriesId", "chartType", "axis", "stack", "color", "transform"], path);
+      if (measure.seriesId !== undefined) {
+        if (typeof measure.seriesId !== "string" || !measure.seriesId.length || measure.seriesId.length > 128) refuse(`${path}.seriesId`, "seriesId must be a non-empty string", "invalid_query");
+        if (seenIds.has(measure.seriesId)) refuse(`${path}.seriesId`, "duplicate seriesId", "invalid_query");
+        seenIds.add(measure.seriesId);
+      }
+      if (measure.chartType !== undefined && (typeof measure.chartType !== "string" || !explorerGraphMeasureChartTypes.has(measure.chartType))) {
+        refuse(`${path}.chartType`, "series chartType must be auto, bar, line, area, or tail", "invalid_query");
+      }
+      if (measure.axis !== undefined && !["auto", "left", "right"].includes(measure.axis)) refuse(`${path}.axis`, "series axis must be auto, left, or right", "invalid_query");
+      if (measure.stack !== undefined && (typeof measure.stack !== "string" || measure.stack.length > 128)) refuse(`${path}.stack`, "stack must be a string", "invalid_query");
+      if (measure.color !== undefined && (typeof measure.color !== "string" || measure.color.length > 64)) refuse(`${path}.color`, "color must be a string", "invalid_query");
+      if (measure.transform !== undefined) {
+        record(measure.transform, `${path}.transform`);
+        if (measure.transform.type !== "none") refuse(`${path}.transform`, "Host-planned graph series and transforms is not available: series are built in the browser from the aggregate rows");
+      }
+      return measure;
+    });
+  }
+  return {
+    chartType,
+    showTable: graph.showTable === true,
+    ...(seriesGroup !== undefined ? {seriesGroup} : {}),
+    ...(graph.valueScale !== undefined ? {valueScale: graph.valueScale} : {}),
+    ...(graph.xScale !== undefined ? {xScale: graph.xScale} : {}),
+    ...(graph.showValues !== undefined ? {showValues: graph.showValues} : {}),
+    ...(graph.relativeMultiplier !== undefined && graph.relativeMultiplier !== null ? {relativeMultiplier: graph.relativeMultiplier} : {}),
+    ...(colorBy !== undefined ? {colorBy} : {}),
+    ...(patternBy !== undefined ? {patternBy} : {}),
+    ...(colorPalette !== undefined ? {colorPalette} : {}),
+    ...(referenceLines !== undefined ? {referenceLines} : {}),
+    measures,
+  };
+}
+
+function graphGroupHash(value) {
+  const text = JSON.stringify(value);
+  let h1 = 0x811c9dc5, h2 = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((code + i) & 0xffff), 0x01000193) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0").slice(0, 4)}`;
+}
+
+function graphNumericValue(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function synthesizeExplorerGraph(plan, columns, rows) {
+  const spec = plan.graphSpec;
+  const breakout = spec.seriesGroup;
+  const colorBy = spec.colorBy;
+  const patternBy = spec.patternBy;
+  const colorPalette = spec.colorPalette;
+  const stylingFields = new Set([colorBy, patternBy].filter(Boolean));
+  const nonBreakout = plan.groupIds.filter((id) => id !== breakout);
+  const labelAxes = nonBreakout.filter((id) => !stylingFields.has(id));
+  const labelFields = labelAxes.length > 0 ? labelAxes : nonBreakout;
+  const textOf = (value) => value === null || value === undefined ? "" : String(value);
+  const axisKeyOf = (row) => JSON.stringify(labelFields.map((id) => row[id]));
+
+  const axisKeys = [];
+  const axisRows = [];
+  const axisSeen = new Set();
+  const groupValues = [];
+  const groupKeys = [];
+  const groupSeen = new Set();
+  const cellIndex = new Map();
+
+  rows.forEach((row, rowIndex) => {
+    const aKey = axisKeyOf(row);
+    if (!axisSeen.has(aKey)) {
+      axisSeen.add(aKey);
+      axisKeys.push(aKey);
+      axisRows.push(row);
+    }
+    if (breakout) {
+      const gVal = row[breakout];
+      const gKey = JSON.stringify(gVal);
+      if (!groupSeen.has(gKey)) {
+        groupSeen.add(gKey);
+        groupKeys.push(gKey);
+        groupValues.push(gVal);
+      }
+      const cellKey = `${aKey}\u0000${gKey}`;
+      if (!cellIndex.has(cellKey)) cellIndex.set(cellKey, rowIndex);
+    } else if (!cellIndex.has(aKey)) {
+      cellIndex.set(aKey, rowIndex);
+    }
+  });
+
+  const labels = axisRows.map((row) => labelFields.length ? labelFields.map((id) => textOf(row[id])).join(" · ") : "");
+  const measureColumns = plan.columns
+    .map((column, index) => (column.kind === "aggregate" ? columns[index] : null))
+    .filter(Boolean);
+  const breakoutEntries = breakout ? groupValues.map((value, i) => ({value, key: groupKeys[i]})) : [{value: null, key: null}];
+  const series = [];
+
+  measureColumns.forEach((column, i) => {
+    const config = spec.measures[i] ?? {};
+    const baseId = config.seriesId ?? `series_${i + 1}`;
+    const seriesChartType = config.chartType && config.chartType !== "auto"
+      ? config.chartType
+      : ["line", "area"].includes(spec.chartType)
+        ? spec.chartType
+        : "bar";
+    const axis = config.axis === "right" ? "right" : "left";
+    for (const group of breakoutEntries) {
+      const indices = axisKeys.map((aKey) => {
+        const lookup = breakout ? `${aKey}\u0000${group.key}` : aKey;
+        const idx = cellIndex.get(lookup);
+        return idx === undefined ? null : idx;
+      });
+      const rawValues = indices.map((idx) => (idx === null ? null : (rows[idx][column.id] ?? null)));
+      const values = rawValues.map(graphNumericValue);
+      const suffix = breakout ? `__${group.value === null ? "null" : graphGroupHash(group.value)}` : "";
+      series.push({
+        id: baseId + suffix,
+        name: breakout ? `${column.label} · ${textOf(group.value)}` : column.label,
+        measure: column.id,
+        values,
+        rawValues,
+        rows: indices,
+        chartType: seriesChartType,
+        axis,
+        ...(breakout ? {groupValue: group.value} : {}),
+        ...(config.stack ? {stack: config.stack} : {}),
+        ...(config.color ? {color: config.color} : {}),
+      });
+    }
+  });
+
+  const graph = {
+    chartType: spec.chartType,
+    labels,
+    labelFields,
+    series,
+    axes: [...new Set(series.map((entry) => entry.axis))].map((id) => ({id})),
+    showTable: spec.showTable,
+    ...(spec.valueScale !== undefined ? {valueScale: spec.valueScale} : {}),
+    ...(spec.xScale !== undefined ? {xScale: spec.xScale} : {}),
+    ...(spec.showValues !== undefined ? {showValues: spec.showValues} : {}),
+    ...(spec.relativeMultiplier !== undefined ? {relativeMultiplier: spec.relativeMultiplier} : {}),
+    ...(spec.referenceLines !== undefined ? {referenceLines: spec.referenceLines} : {}),
+  };
+
+  if (colorBy) {
+    graph.colorBy = colorBy;
+    graph.pointColors = axisRows.map((row) => {
+      const raw = row[colorBy];
+      if (raw === null || raw === undefined) return null;
+      const key = String(raw);
+      if (colorPalette && Object.hasOwn(colorPalette, key)) return colorPalette[key];
+      if (explorerGraphHexColor.test(key)) return key;
+      return null;
+    });
+  }
+
+  if (patternBy) {
+    graph.patternBy = patternBy;
+    graph.pointPatterns = axisRows.map((row) => {
+      const raw = row[patternBy];
+      return raw === true || raw === 1 || raw === "1" || raw === "true" ? "hatch" : null;
+    });
+  }
+
+  if (breakout) {
+    graph.seriesGroup = {
+      field: breakout,
+      label: columns.find((column) => column.id === breakout)?.label ?? breakout,
+      values: groupValues,
+    };
+  }
+
+  return graph;
+}
 
 /**
  * The SPA field id of a published field: `source.<path>` for root fields and
@@ -678,7 +947,7 @@ function planExplorerV1(request, features, options) {
   // Omitted zones stay host-resolved; utc-only hosts resolve them to UTC.
   const instant = (target, path) => { if (target.type === "utc_datetime" && supports.timezones === "utc" && query.timezone !== undefined && query.timezone !== "UTC") refuse(path, "this host converts instants to UTC only"); };
 
-  let grid = false, rollup = false, groupIds = [], aggregateIds = [];
+  let grid = false, rollup = false, groupIds = [], aggregateIds = [], graphSpec = null;
   if (view === "detail") {
     if (state.preventDenormalization === false && features.fields.some((item) => item.collection !== null)) refuse("request.state.preventDenormalization", "denormalized to-many rows are unavailable; collections are nested");
     if (!Array.isArray(state.selected) || !state.selected.length || new Set(state.selected).size !== state.selected.length) refuse("request.state.selected", "expected unique non-empty fields", "invalid_query");
@@ -766,6 +1035,7 @@ function planExplorerV1(request, features, options) {
     for (const group of groupEntries) { query.select.push(typeof group.entry === "string" ? group.entry : {group: group.wire}); columns.push(group.column); }
     if (aggregates.length > limits.max_aggregates) refuse("request.state.aggregates", `at most ${limits.max_aggregates} measures`, "invalid_query");
     const spaIds = new Set(groupBy);
+    const measureFieldWire = new Map();
     for (const [i, item] of aggregates.entries()) {
       keys(item, ["field", "function", "alias", "format", "ignoreNulls", "bucketRanges"], `request.state.aggregates.${i}`);
       const target = field(item.field, `request.state.aggregates.${i}.field`);
@@ -799,6 +1069,7 @@ function planExplorerV1(request, features, options) {
       query.select.push(selection);
       const spa = {id, label: explicit ? item.alias : `${explorerFunctionLabel[name]} of ${explorerFieldLabel(target)}`, type: ["count", "count_distinct", "true_count", "false_count"].includes(name) ? "integer" : ["avg", "true_percentage"].includes(name) ? "decimal" : spaFieldType(target.type)};
       if (typeof item.format === "string") spa.format = item.format;
+      if (!measureFieldWire.has(item.field)) measureFieldWire.set(item.field, alias);
       columns.push({kind: "aggregate", wire: alias, spa});
     }
     if (query.select.length > limits.max_select) refuse("request.state", `at most ${limits.max_select} result columns`, "invalid_query");
@@ -809,11 +1080,23 @@ function planExplorerV1(request, features, options) {
     }
     rollup = view === "aggregate" && !grid && groupBy.length > 0 && state.rollup !== false;
     if (rollup && !supports.rollup) rollup = false;
-    // Sorts name a group or a measure; a rollup keeps group-path order (6.1).
+    // Sorts name a group, a measure alias, or an underlying sortable measure field; a rollup keeps group-path order (6.1).
     const orderBy = Array.isArray(state.orderBy) ? state.orderBy : [];
     orderBy.forEach((order, i) => sortDirection(order ?? {}, `request.state.orderBy.${i}.direction`));
     const wireFor = new Map([...columns.filter((column) => column.kind === "group").map((column) => [column.spa.id, column.wire]), ...columns.filter((column) => column.kind === "aggregate").map((column) => [column.spa.id, column.wire])]);
-    query.order_by = rollup ? [] : orderBy.filter((order) => wireFor.has(order?.field)).slice(0, limits.max_orders).map((order) => ({field: wireFor.get(order.field), direction: order.direction === "desc" ? "desc" : "asc"}));
+    const resolveOrderWire = (fieldId) => {
+      if (wireFor.has(fieldId)) return wireFor.get(fieldId);
+      if (measureFieldWire.has(fieldId) && byId.get(fieldId)?.sortable) return measureFieldWire.get(fieldId);
+      return null;
+    };
+    query.order_by = rollup ? [] : orderBy
+      .map((order) => ({wire: resolveOrderWire(order?.field), direction: order?.direction === "desc" ? "desc" : "asc"}))
+      .filter((order) => order.wire !== null)
+      .slice(0, limits.max_orders)
+      .map((order) => ({field: order.wire, direction: order.direction}));
+    if (view === "graph" && hasAdditiveGraphV1(state.graph)) {
+      graphSpec = validateExplorerV1Graph(state.graph, groupIds, columns.filter((column) => column.kind === "aggregate").length);
+    }
     if (groupBy.length) {
       if (rollup) query.rollup = true;
       if (grid) { query.complete = true; query.limit = Math.min(limits.max_groups, limits.max_limit); query.offset = 0; }
@@ -833,7 +1116,7 @@ function planExplorerV1(request, features, options) {
     if (shape === "grid") delete query.rollup;
     query.export = {all_rows: true, shape};
   } else if (request.exportShape !== undefined) refuse("request.exportShape", "export shapes apply to downloads only", "invalid_query");
-  return {query, columns, view, grid, rollup, groupIds, aggregateIds, page: {number: request.page.number, size: request.page.size}};
+  return {query, columns, view, grid, rollup, groupIds, aggregateIds, ...(graphSpec ? {graphSpec} : {}), page: {number: request.page.number, size: request.page.size}};
 }
 
 /** `translate` for remote_query.explorer.v1: the query object only. */
@@ -887,6 +1170,7 @@ export function toExplorerV1Response(envelope, request, features) {
         return {field: spaFieldId(target), operator: leaf.op === "is_null" ? "is_null" : "equals", ...(leaf.op === "eq" ? {value: leaf.value} : {}), ...(leaf.format ? {groupConfig: {groupFormat: leaf.format}} : {})};
       })}]}));
   if (plan.grid && request.state.aggregateGridColorize === true) response.gridColor = explorerGridColor(rows, columns[2].id, request.state.aggregateGridColorScale);
+  if (plan.view === "graph" && plan.graphSpec) response.graph = synthesizeExplorerGraph(plan, columns, rows);
   return response;
 }
 

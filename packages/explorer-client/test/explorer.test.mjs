@@ -258,7 +258,6 @@ test("availability helpers keep unsupported shared intent intact and refuse befo
     spa("detail", {rowClickAction: "edit"}),
     spa("detail", {preventDenormalization: false}),
     spa("aggregate", {aggregates: [{field: "source.amount", function: "sum", ignoreNulls: true}]}),
-    spa("graph", {graph: {measures: [{axis: "right"}]}}),
     spa("aggregate", {groupBy: ["source.id"], rollup: true}),
     spa("aggregate", {groupBy: ["source.name"], groupConfigs: {"source.name": {groupFormat: "text_prefix", prefixLength: 1}}}),
     spa("detail", {}, {conjunction: "or", items: []}),
@@ -272,6 +271,18 @@ test("availability helpers keep unsupported shared intent intact and refuse befo
     assert.deepEqual(request, before);
     assert.equal(assertExplorerRequestSupported({}, request), request);
   }
+  const visualStyled = spa("graph", {
+    groupBy: ["source.name"],
+    aggregates: [{field: "source.amount", function: "avg", alias: "p50"}, {field: "source.amount", function: "max", alias: "p95"}],
+    graph: {
+      chartType: "horizontal_bar",
+      measures: [
+        {seriesId: "p50", chartType: "bar", axis: "left", stack: "lat", color: "#3b82f6", transform: {type: "none"}},
+        {seriesId: "p95", chartType: "tail", axis: "right"}
+      ]
+    }
+  });
+  assert.equal(assertExplorerRequestSupported(descriptor, visualStyled), visualStyled);
 });
 
 
@@ -308,4 +319,279 @@ test('Explorer read-clock advertisements validate the closed tokens and require 
   }
   f.supports.as_of=false;assert.throws(()=>assertExplorerFeatures(f),/requires supports.as_of/);
   delete f.supports.as_of_tokens;assert.equal(assertExplorerFeatures(f),f);
+});
+
+test("grouped/graph orderBy translates underlying sortable measure field to canonical aggregate alias", () => {
+  const doc = structuredClone(features());
+  doc.fields.push(
+    {...base, id: "p50_us", path: "p50_us", label: "p50 (µs)", type: "decimal", encoding: "decimal-string", operators: numeric, aggregates: ["avg", "min", "max"]},
+    {...base, id: "p95_us", path: "p95_us", label: "p95 (µs)", type: "decimal", encoding: "decimal-string", sortable: false, operators: numeric, aggregates: ["avg", "min", "max"]}
+  );
+  // Graph view: orderBy references underlying sortable field source.p50_us -> translated to aggregate canonical alias p50_s
+  const graphPlan = planExplorerV1Query(spa("graph", {
+    groupBy: ["source.name"],
+    aggregates: [{field: "source.p50_us", function: "avg", alias: "p50 (µs)"}, {field: "source.p95_us", function: "avg", alias: "p95 (µs)"}],
+    orderBy: [{field: "source.p50_us", direction: "asc"}]
+  }), doc);
+  assert.deepEqual(graphPlan.query.order_by, [{field: "p50_s", direction: "asc"}]);
+
+  // Aggregate view (non-rollup): same translation applies; non-sortable field is ignored
+  const aggPlan = planExplorerV1Query(spa("aggregate", {
+    groupBy: ["source.name"],
+    aggregates: [{field: "source.p50_us", function: "avg", alias: "p50 (µs)"}, {field: "source.p95_us", function: "avg", alias: "p95 (µs)"}],
+    rollup: false,
+    orderBy: [{field: "source.p95_us", direction: "desc"}, {field: "source.p50_us", direction: "desc"}]
+  }), doc);
+  assert.deepEqual(aggPlan.query.order_by, [{field: "p50_s", direction: "desc"}]);
+
+  // Aggregate view with rollup keeps group-path order (no order_by)
+  const rollupPlan = planExplorerV1Query(spa("aggregate", {
+    groupBy: ["source.name"],
+    aggregates: [{field: "source.p50_us", function: "avg", alias: "p50 (µs)"}],
+    rollup: true,
+    orderBy: [{field: "source.p50_us", direction: "asc"}]
+  }), doc);
+  assert.equal(rollupPlan.query.order_by, undefined);
+
+  // Explicit aggregate alias and group field still resolve directly
+  const aliasPlan = planExplorerV1Query(spa("graph", {
+    groupBy: ["source.name"],
+    aggregates: [{field: "source.amount", function: "sum", alias: "Total"}],
+    orderBy: [{field: "Total", direction: "desc"}, {field: "source.name", direction: "asc"}]
+  }), doc);
+  assert.deepEqual(aliasPlan.query.order_by, [{field: "Total", direction: "desc"}, {field: "name", direction: "asc"}]);
+});
+
+test("canonical graph without additive v1.x fields preserves exact existing response shape", async () => {
+  const {fetch} = host({answer: (body) => Response.json(result(body.query, [
+    col("name", "string", "group", {field: "name"}),
+    col("sum_source_amount", "decimal", "aggregate", {aggregate: "sum", field: "amount"})
+  ], [["Rust", "12.50"], ["Go", "24.00"]], {
+    total_count: 2,
+    row_meta: [
+      {level: 1, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value: "Rust"}]}},
+      {level: 1, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value: "Go"}]}}
+    ]
+  }))});
+  const adapter = adapterFor(fetch);
+  const response = await adapter.execute(spa("graph", {
+    groupBy: ["source.name"],
+    aggregates: [{field: "source.amount", function: "sum"}],
+    graph: {chartType: "bar"}
+  }));
+  assert.equal(Object.hasOwn(response, "graph"), false);
+  assert.deepEqual(response.rows, [
+    {"source.name": "Rust", sum_source_amount: "12.50"},
+    {"source.name": "Go", sum_source_amount: "24.00"}
+  ]);
+});
+
+test("canonical graph synthesizes horizontal_bar + tail, log scale, colorBy/patternBy label exclusion, referenceLines, showValues, relativeMultiplier", async () => {
+  const doc = structuredClone(features());
+  doc.fields.push(
+    {...base, id: "group_name", path: "group_name", label: "Group", type: "string", encoding: "string", operators: numeric, aggregates: ["count"]},
+    {...base, id: "is_pure", path: "is_pure", label: "Is Pure", type: "boolean", encoding: "json", operators: ["eq"], aggregates: ["count"]},
+    {...base, id: "p50_us", path: "p50_us", label: "p50 (µs)", type: "decimal", encoding: "decimal-string", operators: numeric, aggregates: ["avg"]},
+    {...base, id: "p95_us", path: "p95_us", label: "p95 (µs)", type: "decimal", encoding: "decimal-string", operators: numeric, aggregates: ["avg"]}
+  );
+  doc.limits.max_group_by = 4;
+  let sent;
+  const {fetch} = host({doc: () => doc, answer: (body) => {
+    sent = body;
+    return Response.json(result(body.query, [
+      col("name", "string", "group", {field: "name"}),
+      col("group_name", "string", "group", {field: "group_name"}),
+      col("is_pure", "boolean", "group", {field: "is_pure"}),
+      col("p50_s", "decimal", "aggregate", {aggregate: "avg", field: "p50_us"}),
+      col("p95_s", "decimal", "aggregate", {aggregate: "avg", field: "p95_us"})
+    ], [
+      ["Rust", "compiled", false, "120.50", "240.00"],
+      ["Python", "#f97316", true, "1450.25", "2900.75"],
+      ["Unknown", "other", null, "2500.00", null]
+    ], {
+      total_count: 3,
+      row_meta: [
+        {level: 3, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value: "Rust"}]}},
+        {level: 3, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value: "Python"}]}},
+        {level: 3, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value: "Unknown"}]}}
+      ]
+    }));
+  }});
+  const adapter = adapterFor(fetch);
+  const response = await adapter.execute(spa("graph", {
+    groupBy: ["source.name", "source.group_name", "source.is_pure"],
+    aggregates: [
+      {field: "source.p50_us", function: "avg", alias: "p50 (µs)"},
+      {field: "source.p95_us", function: "avg", alias: "p95 (µs)"}
+    ],
+    orderBy: [{field: "source.p50_us", direction: "asc"}],
+    graph: {
+      chartType: "horizontal_bar",
+      valueScale: "log",
+      showValues: true,
+      relativeMultiplier: "min",
+      colorBy: "source.group_name",
+      patternBy: "source.is_pure",
+      colorPalette: {compiled: "#3b82f6", managed: "#22c55e"},
+      referenceLines: [{value: 1000, label: "1 ms SLA", color: "#f59e0b", axis: "left"}],
+      measures: [{chartType: "bar"}, {chartType: "tail"}]
+    }
+  }));
+  assert.deepEqual(sent.query.order_by, [{field: "p50_s", direction: "asc"}]);
+  assert.ok(response.graph);
+  assert.equal(response.graph.chartType, "horizontal_bar");
+  assert.deepEqual(response.graph.labelFields, ["source.name"]);
+  assert.deepEqual(response.graph.labels, ["Rust", "Python", "Unknown"]);
+  assert.equal(response.graph.valueScale, "log");
+  assert.equal(response.graph.showValues, true);
+  assert.equal(response.graph.relativeMultiplier, "min");
+  assert.equal(response.graph.colorBy, "source.group_name");
+  assert.equal(response.graph.patternBy, "source.is_pure");
+  assert.deepEqual(response.graph.pointColors, ["#3b82f6", "#f97316", null]);
+  assert.deepEqual(response.graph.pointPatterns, [null, "hatch", null]);
+  assert.deepEqual(response.graph.referenceLines, [{value: 1000, label: "1 ms SLA", color: "#f59e0b", axis: "left"}]);
+  assert.deepEqual(response.graph.axes, [{id: "left"}]);
+  assert.equal(response.graph.series.length, 2);
+  assert.deepEqual(response.graph.series[0], {
+    id: "series_1", name: "p50 (µs)", measure: "p50 (µs)",
+    values: [120.5, 1450.25, 2500], rawValues: ["120.50", "1450.25", "2500.00"],
+    rows: [0, 1, 2], chartType: "bar", axis: "left"
+  });
+  assert.deepEqual(response.graph.series[1], {
+    id: "series_2", name: "p95 (µs)", measure: "p95 (µs)",
+    values: [240, 2900.75, null], rawValues: ["240.00", "2900.75", null],
+    rows: [0, 1, 2], chartType: "tail", axis: "left"
+  });
+});
+
+test("canonical graph synthesizes dumbbell, dual axes, xScale log + seriesGroup breakout, patternBy coercions, and styling-only label fallback", async () => {
+  const doc = structuredClone(features());
+  doc.fields.push(
+    {...base, id: "workers", path: "workers", label: "Workers", type: "integer", encoding: "json", operators: numeric, aggregates: ["avg"]},
+    {...base, id: "flag", path: "flag", label: "Flag", type: "string", encoding: "string", operators: numeric, aggregates: ["count"]}
+  );
+  // 1. Dumbbell with dual axes, stack/color/seriesId, and patternBy truthy string/numeric coercions
+  const {fetch: dbFetch} = host({doc: () => doc, answer: (body) => Response.json(result(body.query, [
+    col("name", "string", "group", {field: "name"}),
+    col("flag", "string", "group", {field: "flag"}),
+    col("min_source_amount", "decimal", "aggregate", {aggregate: "min", field: "amount"}),
+    col("max_source_amount", "decimal", "aggregate", {aggregate: "max", field: "amount"})
+  ], [
+    ["A", "1", "10.00", "50.00"],
+    ["B", "true", "20.00", "80.00"],
+    ["C", "0", "30.00", "90.00"],
+    ["D", "false", "40.00", "100.00"]
+  ], {
+    total_count: 4,
+    row_meta: ["A", "B", "C", "D"].map((v) => ({level: 2, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value: v}]}}))
+  }))});
+  const dbRes = await adapterFor(dbFetch).execute(spa("graph", {
+    groupBy: ["source.name", "source.flag"],
+    aggregates: [{field: "source.amount", function: "min"}, {field: "source.amount", function: "max"}],
+    graph: {
+      chartType: "dumbbell",
+      showValues: true,
+      relativeMultiplier: "max",
+      patternBy: "source.flag",
+      measures: [
+        {seriesId: "low", chartType: "bar", axis: "left", stack: "range", color: "#22c55e"},
+        {seriesId: "high", chartType: "line", axis: "right", color: "#ef4444"}
+      ]
+    }
+  }));
+  assert.equal(dbRes.graph.chartType, "dumbbell");
+  assert.equal(dbRes.graph.relativeMultiplier, "max");
+  assert.deepEqual(dbRes.graph.labelFields, ["source.name"]);
+  assert.deepEqual(dbRes.graph.labels, ["A", "B", "C", "D"]);
+  assert.deepEqual(dbRes.graph.pointPatterns, ["hatch", "hatch", null, null]);
+  assert.deepEqual(dbRes.graph.axes, [{id: "left"}, {id: "right"}]);
+  assert.equal(dbRes.graph.series[0].id, "low");
+  assert.equal(dbRes.graph.series[0].stack, "range");
+  assert.equal(dbRes.graph.series[0].color, "#22c55e");
+  assert.equal(dbRes.graph.series[1].id, "high");
+  assert.equal(dbRes.graph.series[1].axis, "right");
+  assert.equal(dbRes.graph.series[1].chartType, "line");
+
+  // 2. xScale: "log" + valueScale: "log" with seriesGroup breakout and sparse rows
+  const {fetch: scaleFetch} = host({doc: () => doc, answer: (body) => Response.json(result(body.query, [
+    col("workers", "integer", "group", {field: "workers"}),
+    col("name", "string", "group", {field: "name"}),
+    col("avg_source_amount", "decimal", "aggregate", {aggregate: "avg", field: "amount"})
+  ], [
+    [1, "Rust", "100"],
+    [4, "Rust", "120"],
+    [1, "Go", "200"]
+  ], {
+    total_count: 3,
+    row_meta: [
+      {level: 2, kind: "detail", drilldown: {column: "workers", filters: [{field: "workers", op: "eq", value: 1}]}},
+      {level: 2, kind: "detail", drilldown: {column: "workers", filters: [{field: "workers", op: "eq", value: 4}]}},
+      {level: 2, kind: "detail", drilldown: {column: "workers", filters: [{field: "workers", op: "eq", value: 1}]}}
+    ]
+  }))});
+  const scaleRes = await adapterFor(scaleFetch).execute(spa("graph", {
+    groupBy: ["source.workers", "source.name"],
+    aggregates: [{field: "source.amount", function: "avg"}],
+    graph: {chartType: "line", xScale: "log", valueScale: "log", seriesGroup: "source.name"}
+  }));
+  assert.equal(scaleRes.graph.xScale, "log");
+  assert.equal(scaleRes.graph.valueScale, "log");
+  assert.deepEqual(scaleRes.graph.labelFields, ["source.workers"]);
+  assert.deepEqual(scaleRes.graph.labels, ["1", "4"]);
+  assert.deepEqual(scaleRes.graph.seriesGroup, {field: "source.name", label: "Name", values: ["Rust", "Go"]});
+  assert.equal(scaleRes.graph.series.length, 2);
+  assert.equal(scaleRes.graph.series[0].chartType, "line");
+  assert.equal(scaleRes.graph.series[0].groupValue, "Rust");
+  assert.deepEqual(scaleRes.graph.series[0].values, [100, 120]);
+  assert.deepEqual(scaleRes.graph.series[0].rows, [0, 1]);
+  assert.equal(scaleRes.graph.series[1].groupValue, "Go");
+  assert.deepEqual(scaleRes.graph.series[1].values, [200, null]);
+  assert.deepEqual(scaleRes.graph.series[1].rows, [2, null]);
+
+  // 3. When colorBy is the only non-breakout group, it is retained in labelFields
+  const {fetch: onlyColorFetch} = host({doc: () => doc, answer: (body) => Response.json(result(body.query, [
+    col("name", "string", "group", {field: "name"}),
+    col("count_source_id", "integer", "aggregate", {aggregate: "count", field: "id"})
+  ], [["compiled", 5], ["managed", 3]], {
+    total_count: 2,
+    row_meta: [
+      {level: 1, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value: "compiled"}]}},
+      {level: 1, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value: "managed"}]}}
+    ]
+  }))});
+  const onlyColorRes = await adapterFor(onlyColorFetch).execute(spa("graph", {
+    groupBy: ["source.name"],
+    aggregates: [{field: "source.id", function: "count"}],
+    graph: {colorBy: "source.name", colorPalette: {compiled: "#3b82f6", managed: "#22c55e"}}
+  }));
+  assert.deepEqual(onlyColorRes.graph.labelFields, ["source.name"]);
+  assert.deepEqual(onlyColorRes.graph.labels, ["compiled", "managed"]);
+  assert.deepEqual(onlyColorRes.graph.pointColors, ["#3b82f6", "#22c55e"]);
+});
+
+test("canonical graph validates colorBy, patternBy, colorPalette, referenceLines, and still refuses server-side transforms", () => {
+  const doc = features();
+  const baseGraph = (graph) => spa("graph", {
+    groupBy: ["source.name", "source.active"],
+    aggregates: [{field: "source.amount", function: "sum"}],
+    graph
+  });
+  // colorBy / patternBy must be in groupBy and not equal to seriesGroup
+  assert.throws(() => planExplorerV1Query(baseGraph({colorBy: "source.id"}), doc), /colorBy must be listed in groupBy/);
+  assert.throws(() => planExplorerV1Query(baseGraph({colorBy: "source.active", seriesGroup: "source.active"}), doc), /colorBy must not equal seriesGroup/);
+  assert.throws(() => planExplorerV1Query(baseGraph({patternBy: "source.id"}), doc), /patternBy must be listed in groupBy/);
+  assert.throws(() => planExplorerV1Query(baseGraph({patternBy: "source.active", seriesGroup: "source.active"}), doc), /patternBy must not equal seriesGroup/);
+  // colorPalette <= 64 entries and #RRGGBB values
+  const tooManyColors = Object.fromEntries(Array.from({length: 65}, (_, i) => [`k${i}`, "#3b82f6"]));
+  assert.throws(() => planExplorerV1Query(baseGraph({colorBy: "source.active", colorPalette: tooManyColors}), doc), /at most 64 entries/);
+  assert.throws(() => planExplorerV1Query(baseGraph({colorBy: "source.active", colorPalette: {a: "red"}}), doc), /#RRGGBB/);
+  assert.throws(() => planExplorerV1Query(baseGraph({colorBy: "source.active", colorPalette: {["x".repeat(81)]: "#3b82f6"}}), doc), /1 to 80 characters/);
+  // referenceLines <= 8 entries and finite value
+  const tooManyRefs = Array.from({length: 9}, (_, i) => ({value: i + 1}));
+  assert.throws(() => planExplorerV1Query(baseGraph({referenceLines: tooManyRefs}), doc), /at most 8 reference lines/);
+  assert.throws(() => planExplorerV1Query(baseGraph({referenceLines: [{value: Number.NaN}]}), doc), /finite number/);
+  assert.throws(() => planExplorerV1Query(baseGraph({referenceLines: [{value: Number.POSITIVE_INFINITY}]}), doc), /finite number/);
+  assert.throws(() => planExplorerV1Query(baseGraph({referenceLines: [{value: "1000"}]}), doc), /finite number/);
+  // Server-side transform is still refused when graph.series_planning is unsupported
+  assert.throws(() => planExplorerV1Query(baseGraph({measures: [{chartType: "line", transform: {type: "running_total"}}]}), doc), /Host-planned graph series/);
 });
