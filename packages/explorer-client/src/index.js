@@ -778,6 +778,7 @@ export function toExplorerV1Descriptor(features) {
       aggregateFunctions, filterOperators: field.operators.map((op) => explorerReverseOperators[op]).filter(Boolean)};
     descriptor.metadata = {...descriptor.metadata, canonical: {groupFormats: supports.group_formats ? [...field.group_formats] : [], buckets: supports.buckets ? [...field.buckets] : [], dateShortcuts: supports.date_shortcuts ? [...field.date_shortcuts] : []}};
     if (Array.isArray(field.choices)) descriptor.choices = field.choices;
+    if (Array.isArray(field.value_tones)) descriptor.metadata.valueTones = field.value_tones;
     if (field.picker_hidden === true) descriptor.pickerHidden = true;
     if (field.collection !== null) {
       const collection = collections.get(field.collection);
@@ -1153,15 +1154,17 @@ export function toExplorerV1Response(envelope, request, features) {
     spaColumnFor.set(wire.id, spa.id);
     return spa;
   });
-  const rows = data.rows.map((row) => Object.fromEntries(plan.columns.map((column, i) => {
+  const spaRow = (row) => Object.fromEntries(plan.columns.map((column, i) => {
     const value = Array.isArray(row) ? row[i] : row[data.columns[i].id];
     if (column.kind !== "collection") return [columns[i].id, value];
     const children = data.subtables[data.columns[i].id].columns;
     return [columns[i].id, value.map((child) => Object.fromEntries(columns[i].nestedFields.map((nestedField, j) => [nestedField.id, Array.isArray(child) ? child[j] : child[children[j]]])))];
-  })));
+  }));
+  const rows = data.rows.map(spaRow);
   const response = {schema: "selecto.spa.query-response/v1", columns, rows,
     page: {...plan.page, ...(data.total_count !== undefined ? {totalRows: data.total_count} : {})},
     metadata: {canonical: {profile: canonical.EXPLORER_PROFILE, fingerprint: features.domain.fingerprint, publication: features.domain.publication, revision: features.revision, hasMore: data.page.has_more, ...(data.complete ? {complete: true} : {})}}};
+  if (data.rollup_ancestors) response.rollupAncestors = data.rollup_ancestors.map(({level, row}) => ({rollupLevel: level, row: spaRow(row)}));
   if (Array.isArray(data.row_meta)) response.rowMeta = data.row_meta.map((meta) => ({rollupLevel: meta.level, rollupKind: meta.kind,
     drilldowns: meta.drilldown === null ? [] : [{columnId: spaColumnFor.get(meta.drilldown.column) ?? meta.drilldown.column,
       constraints: meta.drilldown.filters.map((leaf) => {
@@ -1204,7 +1207,7 @@ export const explorerProfile = Object.freeze({
 /**
  * One `SelectoHostAdapter`-shaped object for every framework (Vue, React,
  * Angular, Svelte and their wrappers). Discovery (catalog -> manifest ->
- * domain -> profile metadata) is refreshed for every call and never cached
+ * published domain -> profile metadata) is refreshed for every call and never cached
  * across requests. `getDomain`/`listDomains` bind each domain to the
  * publication the UI loaded; `execute` refuses drift from that binding (or from
  * the request's own `publication`) before any query, and the host refuses a
@@ -1231,7 +1234,11 @@ export function createCanonicalHostAdapter(options = {}) {
     const manifest = await client.manifest(entry.manifest, signal);
     const strategy = profiles.find((profile) => profile.accepts({entry, manifest}));
     if (!strategy) refuse("domainId", "the host advertises no supported canonical explorer profile", "operation_unsupported");
-    const canonicalDomain = await client.domain(manifest, signal);
+    // The built-in Explorer strategy binds the public features directly to the
+    // manifest. A host can keep the physical domain private. Always validate
+    // advertised documents, and retain full discovery for other strategies.
+    const privateDomain = strategy === explorerProfile && !manifest.routes.some(route => route.operation_id === "getDomain");
+    const canonicalDomain = privateDomain ? undefined : await client.domain(manifest, signal);
     return {strategy, context: await strategy.discover({client, entry, manifest, canonicalDomain, signal})};
   }
   function describe(id, {strategy, context}) {

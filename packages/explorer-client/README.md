@@ -154,6 +154,18 @@ any drift after the UI loaded the domain is refused before a query
 profile stay Detail-only and list what they lack at
 `metadata.canonical.unsupported`.
 
+The built-in Explorer profile can use bound public features when the host
+omits `getDomain` to keep physical schema details private. In that case its
+`canonicalDomain` is undefined. An advertised domain is always fetched and
+validated. Detail-only and custom strategies still require the domain document.
+
+Two optional host extensions support the paged Sales view. Field
+`value_tones` become `metadata.valueTones` without coercing typed values.
+Result `data.rollup_ancestors` entries contain a subtotal `level` and a `row`
+in the requested row format. The client maps these to `rollupAncestors`
+using the same column IDs and numeric checks as the page. They supply full
+filtered subtotals for repeated headings and do not add rows to the page.
+
 The descriptor (`toExplorerV1Descriptor`) offers the Detail, Aggregate and
 Graph views, the aggregate grid and export only as the host's `supports`
 promise them. `planExplorerV1Query` translates the SPA request: field and

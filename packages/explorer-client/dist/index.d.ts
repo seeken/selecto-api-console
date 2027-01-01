@@ -12,7 +12,7 @@ export interface ExplorerGraphMeasure {seriesId?: string; chartType?: ExplorerGr
 export interface ExplorerGraphState {chartType?: ExplorerGraphChartType; seriesGroup?: string; showTable?: boolean; valueScale?: ExplorerGraphAxisScale; xScale?: ExplorerGraphAxisScale; showValues?: boolean; relativeMultiplier?: "min" | "max" | null; colorBy?: string; patternBy?: string; colorPalette?: Record<string, string>; referenceLines?: ExplorerGraphReferenceLine[]; measures?: ExplorerGraphMeasure[]; [key: string]: unknown;}
 export interface ExplorerGraphResponseSeries {id: string; name: string; measure: string; values: Array<number | null>; rawValues: Array<number | string | null>; rows: Array<number | null>; chartType: "bar" | "line" | "area" | "tail"; axis: "left" | "right"; groupValue?: unknown; stack?: string; color?: string;}
 export interface ExplorerGraphResponse {chartType: ExplorerGraphChartType; labels: string[]; labelFields: string[]; series: ExplorerGraphResponseSeries[]; axes: Array<{id: "left" | "right"}>; showTable: boolean; seriesGroup?: {field: string; label: string; values: unknown[]}; valueScale?: ExplorerGraphAxisScale; xScale?: ExplorerGraphAxisScale; showValues?: boolean; relativeMultiplier?: "min" | "max"; colorBy?: string; patternBy?: string; pointColors?: Array<string | null>; pointPatterns?: Array<"hatch" | null>; referenceLines?: ExplorerGraphReferenceLine[];}
-export interface ExplorerQueryResponse {schema: "selecto.spa.query-response/v1"; columns: Array<{id: string; label: string; encoding?: Column["encoding"]; type: ExplorerDescriptor["fields"][number]["type"]}>; rows: Array<Record<string, unknown>>; page: {number: number; size: number}; graph?: ExplorerGraphResponse; metadata: {canonical: {fingerprint: string; publication: string; hasMore: boolean}};}
+export interface ExplorerQueryResponse {rollupAncestors?: Array<{rollupLevel: number; row: Record<string, unknown>}>; schema: "selecto.spa.query-response/v1"; columns: Array<{id: string; label: string; encoding?: Column["encoding"]; type: ExplorerDescriptor["fields"][number]["type"]}>; rows: Array<Record<string, unknown>>; page: {number: number; size: number}; graph?: ExplorerGraphResponse; metadata: {canonical: {fingerprint: string; publication: string; hasMore: boolean}};}
 export interface ExplorerClient {getRootPredicateContext(id:string,options?:{signal?:AbortSignal}):Promise<RootPredicateContext>;executeRootPredicateIntent(intent:RootPredicateIntent,options?:{signal?:AbortSignal;requestId?:string}):Promise<ExplorerQueryResponse>;listDomains(): Promise<ExplorerDescriptor[]>; getDomain(id: string): Promise<ExplorerDescriptor>; execute(request: ExplorerQueryRequest, options?: {signal?: AbortSignal; requestId?: string}): Promise<ExplorerQueryResponse>;}
 export class ExplorerIntentError extends Error {code: string; path: string; details: {path: string}; constructor(path: string, message: string, code?: string);}
 export function createExplorerClient(options?: ClientOptions): ExplorerClient;
@@ -63,12 +63,12 @@ export interface UnsupportedExplorerFeature {id: string; label: string; reason: 
 export function unsupportedExplorerFeatures(metadata: ExplorerMetadata): UnsupportedExplorerFeature[];
 export class StaleResultError extends Error {name: "AbortError"; code: "stale_result"; stale: true; constructor(message?: string);}
 export interface ExplorerProfileBinding {fingerprint: string; publication: string; revision?: string;}
-export interface ExplorerProfileContext {profile: string; entry: CatalogEntry; manifest: Manifest; canonicalDomain: Record<string, unknown>; binding: ExplorerProfileBinding; [key: string]: unknown;}
+export interface ExplorerProfileContext {profile: string; entry: CatalogEntry; manifest: Manifest; canonicalDomain: Record<string, unknown> | undefined; binding: ExplorerProfileBinding; [key: string]: unknown;}
 /** A canonical profile strategy; `remote_query.explorer.v1` adds a second implementation. */
 export interface ExplorerProfileStrategy<Context extends ExplorerProfileContext = ExplorerProfileContext> {
   id: string;
   accepts(discovery: {manifest: Manifest; entry: CatalogEntry}): boolean;
-  discover(discovery: {client: CanonicalClient; entry: CatalogEntry; manifest: Manifest; canonicalDomain: Record<string, unknown>; signal?: AbortSignal}): Promise<Context>;
+  discover(discovery: {client: CanonicalClient; entry: CatalogEntry; manifest: Manifest; canonicalDomain: Context["canonicalDomain"]; signal?: AbortSignal}): Promise<Context>;
   describe(context: Context): ExplorerDescriptor;
   translate(request: ExplorerQueryRequest, context: Context): RemoteQuery | ExplorerQuery;
   run(client: CanonicalClient, context: Context, query: any, options: {signal?: AbortSignal; requestId?: string}): Promise<RemoteResult | ExplorerResult>;
@@ -76,7 +76,7 @@ export interface ExplorerProfileStrategy<Context extends ExplorerProfileContext 
   /** Optional full-result download (explorer.v1). */
   export?(client: CanonicalClient, context: Context, request: ExplorerQueryRequest, format: ExplorerExportFormat, options: {signal?: AbortSignal; requestId?: string}): Promise<ExplorerExportBytes>;
 }
-export const detailProfile: ExplorerProfileStrategy<ExplorerProfileContext & {metadata: ExplorerMetadata}>;
+export const detailProfile: ExplorerProfileStrategy<ExplorerProfileContext & {metadata: ExplorerMetadata; canonicalDomain: Record<string, unknown>}>;
 export interface CanonicalHostAdapterOptions extends ClientOptions {profiles?: ExplorerProfileStrategy<any>[]; supersede?: false | "domain" | "adapter";}
 export interface CanonicalHostAdapter extends Omit<ExplorerClient, "listDomains" | "getDomain" | "execute"> {
   transport: "canonical";

@@ -303,14 +303,18 @@ function normalDecimal(text) {
 function assertExactResultNumbers(value, numberTokens) {
   if (!numberTokens) return value;
   const data = value.data;
-  data.rows.forEach((row, i) => data.columns.forEach((column, j) => {
+  const checkRow = (row, path) => data.columns.forEach((column, j) => {
     if (!["integer", "decimal"].includes(column.type) || column.encoding !== "json") return;
-    const token = numberTokens.get(`/data/rows/${i}/${Array.isArray(row) ? j : pointerKey(column.id)}`);
+    const token = numberTokens.get(`/data/${path}/${Array.isArray(row) ? j : pointerKey(column.id)}`);
     if (token === undefined) return;
     const exact = column.type === "integer" ? /^-?(?:0|[1-9]\d*)$/.test(token) && Number.isSafeInteger(Number(token))
       : /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(token) && !/e/i.test(String(Number(token))) && normalDecimal(token) === normalDecimal(String(Number(token)));
-    if (!exact) throw new CanonicalWireError(`rows.${i}.${column.id}`, "inexact numeric lexeme; exact values require decimal-string");
-  }));
+    if (!exact) throw new CanonicalWireError(`${path.replaceAll("/", ".")}.${column.id}`, "inexact numeric lexeme; exact values require decimal-string");
+  });
+  data.rows.forEach((row, i) => checkRow(row, `rows/${i}`));
+  if (data.format === "selecto.explorer-query-result") {
+    data.rollup_ancestors?.forEach(({row}, i) => checkRow(row, `rollup_ancestors/${i}/row`));
+  }
   return value;
 }
 
@@ -1043,7 +1047,7 @@ function assertExplorerResult(value, {features, query = {}, requestId} = {}) {
   if (rowFormat !== (query.row_format ?? "arrays")) throw new CanonicalWireError("response.data.row_format", "does not match request");
   const rows = array(data.rows, "response.data.rows");
   const cell = (row, column, j) => rowFormat === "arrays" ? row[j] : row[column.id];
-  rows.forEach((row, i) => {
+  const validateRow = (row, i) => {
     if (rowFormat === "arrays") { if (!Array.isArray(row) || row.length !== columns.length) throw new CanonicalWireError(`rows.${i}`, "row width differs from columns"); }
     else { record(row, `rows.${i}`); if (Object.keys(row).length !== ids.size || Object.keys(row).some((key) => !ids.has(key))) throw new CanonicalWireError(`rows.${i}`, "row keys differ from columns"); }
     columns.forEach((column, j) => {
@@ -1054,7 +1058,22 @@ function assertExplorerResult(value, {features, query = {}, requestId} = {}) {
         if (Array.isArray(child) ? child.length !== width : Object.keys(record(child, `rows.${i}.${column.id}.${k}`)).length !== width) throw new CanonicalWireError(`rows.${i}.${column.id}.${k}`, "child width differs from subtable columns");
       });
     });
-  });
+  };
+  rows.forEach(validateRow);
+  if (data.rollup_ancestors !== undefined) {
+    const ancestors = array(data.rollup_ancestors, "response.data.rollup_ancestors");
+    const depth = query.group_by?.length ?? 0;
+    if (!query.rollup || depth < 2 || ancestors.length > rows.length * (depth - 1)) {
+      throw new CanonicalWireError("rollup_ancestors", "expected only parents of visible rollup rows");
+    }
+    ancestors.forEach((entry, i) => {
+      const path = `rollup_ancestors.${i}`;
+      record(entry, path);
+      const level = integer(entry.level, path + ".level");
+      if (level < 1 || level >= depth) throw new CanonicalWireError(path, "expected a subtotal level");
+      validateRow(entry.row, path);
+    });
+  }
   if (integer(data.row_count, "response.data.row_count") !== rows.length) throw new CanonicalWireError("row_count", "differs from returned rows");
   record(data.page, "response.data.page");
   integer(data.page.limit, "page.limit"); integer(data.page.offset, "page.offset"); bool(data.page.has_more, "page.has_more");
@@ -1871,6 +1890,7 @@ function toExplorerV1Descriptor(features) {
       aggregateFunctions, filterOperators: field.operators.map((op) => explorerReverseOperators[op]).filter(Boolean)};
     descriptor.metadata = {...descriptor.metadata, canonical: {groupFormats: supports.group_formats ? [...field.group_formats] : [], buckets: supports.buckets ? [...field.buckets] : [], dateShortcuts: supports.date_shortcuts ? [...field.date_shortcuts] : []}};
     if (Array.isArray(field.choices)) descriptor.choices = field.choices;
+    if (Array.isArray(field.value_tones)) descriptor.metadata.valueTones = field.value_tones;
     if (field.picker_hidden === true) descriptor.pickerHidden = true;
     if (field.collection !== null) {
       const collection = collections.get(field.collection);
@@ -2246,15 +2266,17 @@ function toExplorerV1Response(envelope, request, features) {
     spaColumnFor.set(wire.id, spa.id);
     return spa;
   });
-  const rows = data.rows.map((row) => Object.fromEntries(plan.columns.map((column, i) => {
+  const spaRow = (row) => Object.fromEntries(plan.columns.map((column, i) => {
     const value = Array.isArray(row) ? row[i] : row[data.columns[i].id];
     if (column.kind !== "collection") return [columns[i].id, value];
     const children = data.subtables[data.columns[i].id].columns;
     return [columns[i].id, value.map((child) => Object.fromEntries(columns[i].nestedFields.map((nestedField, j) => [nestedField.id, Array.isArray(child) ? child[j] : child[children[j]]])))];
-  })));
+  }));
+  const rows = data.rows.map(spaRow);
   const response = {schema: "selecto.spa.query-response/v1", columns, rows,
     page: {...plan.page, ...(data.total_count !== undefined ? {totalRows: data.total_count} : {})},
     metadata: {canonical: {profile: canonical.EXPLORER_PROFILE, fingerprint: features.domain.fingerprint, publication: features.domain.publication, revision: features.revision, hasMore: data.page.has_more, ...(data.complete ? {complete: true} : {})}}};
+  if (data.rollup_ancestors) response.rollupAncestors = data.rollup_ancestors.map(({level, row}) => ({rollupLevel: level, row: spaRow(row)}));
   if (Array.isArray(data.row_meta)) response.rowMeta = data.row_meta.map((meta) => ({rollupLevel: meta.level, rollupKind: meta.kind,
     drilldowns: meta.drilldown === null ? [] : [{columnId: spaColumnFor.get(meta.drilldown.column) ?? meta.drilldown.column,
       constraints: meta.drilldown.filters.map((leaf) => {
@@ -2297,7 +2319,7 @@ const explorerProfile = Object.freeze({
 /**
  * One `SelectoHostAdapter`-shaped object for every framework (Vue, React,
  * Angular, Svelte and their wrappers). Discovery (catalog -> manifest ->
- * domain -> profile metadata) is refreshed for every call and never cached
+ * published domain -> profile metadata) is refreshed for every call and never cached
  * across requests. `getDomain`/`listDomains` bind each domain to the
  * publication the UI loaded; `execute` refuses drift from that binding (or from
  * the request's own `publication`) before any query, and the host refuses a
@@ -2324,7 +2346,11 @@ function createCanonicalHostAdapter(options = {}) {
     const manifest = await client.manifest(entry.manifest, signal);
     const strategy = profiles.find((profile) => profile.accepts({entry, manifest}));
     if (!strategy) refuse("domainId", "the host advertises no supported canonical explorer profile", "operation_unsupported");
-    const canonicalDomain = await client.domain(manifest, signal);
+    // The built-in Explorer strategy binds the public features directly to the
+    // manifest. A host can keep the physical domain private. Always validate
+    // advertised documents, and retain full discovery for other strategies.
+    const privateDomain = strategy === explorerProfile && !manifest.routes.some(route => route.operation_id === "getDomain");
+    const canonicalDomain = privateDomain ? undefined : await client.domain(manifest, signal);
     return {strategy, context: await strategy.discover({client, entry, manifest, canonicalDomain, signal})};
   }
   function describe(id, {strategy, context}) {

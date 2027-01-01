@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {createCanonicalHostAdapter, parseBucketRanges, planExplorerV1Query, toExplorerV1Descriptor, ExplorerIntentError} from "../dist/index.js";
+import {assertExactResultNumbers} from "@selecto/canonical-client";
+import {createCanonicalHostAdapter, parseBucketRanges, planExplorerV1Query, toExplorerV1Descriptor, toExplorerV1Response, ExplorerIntentError} from "../dist/index.js";
 
 // A synthetic explorer.v1 host (independently authored; shapes follow
 // docs/remote_query_explorer.md sections 2-4).
@@ -30,12 +31,16 @@ const metadata = {format: "selecto.explorer-metadata", format_version: 1, domain
 function result(query, columns, rows, extra = {}) {
   return {ok: true, data: {format: "selecto.explorer-query-result", format_version: 1, domain: {fingerprint: "fp"}, features: {revision: "sha256:r1"}, columns, rows, row_count: rows.length, row_format: "arrays", subtables: {}, page: {limit: query.limit ?? 30, offset: query.offset ?? 0, has_more: false}, ...extra}, meta: {}};
 }
-function host({explorer = true, answer, doc = () => features(), exported} = {}) {
+function host({explorer = true, publishDomain = true, answer, doc = () => features(), exported} = {}) {
   const calls = [];
   const fetch = async (path, init = {}) => {
     calls.push({path, init});
     if (path === "/api/catalog") return Response.json({format: "selecto.domain-catalog", format_version: 1, domains: [{id: "items", label: "Items", manifest: "/api/items", explorer_metadata: "/api/items/explorer", publication: doc().domain.publication}]});
-    if (path === "/api/items") return Response.json(manifest(explorer));
+    if (path === "/api/items") {
+      const value = manifest(explorer);
+      if (!publishDomain) value.routes = value.routes.filter(route => route.operation_id !== "getDomain");
+      return Response.json(value);
+    }
     if (path === "/api/items/explorer") return Response.json(metadata);
     if (path === "/api/items/explorer-features") return Response.json(doc());
     if (path === "/api/items/domain") return Response.json({domain_fingerprint: "fp", source: {fields: ["id"], columns: {id: {}}}});
@@ -87,6 +92,24 @@ test("explorer.v1 descriptor advertises views, grid, export and field capabiliti
   assert.ok(unsupported.includes("service.saved_views"));
 });
 
+test("Explorer can bind public features with a private domain and still rejects mismatched fingerprints", async () => {
+  const doc = features();
+  const {fetch, calls} = host({publishDomain: false, doc: () => doc});
+  const adapter = adapterFor(fetch);
+  assert.equal((await adapter.getDomain("items")).id, "items");
+  doc.domain.fingerprint = "mismatch";
+  await assert.rejects(adapter.execute(spa("detail", {})), /fingerprint/);
+  assert.ok(!calls.some(call => call.path.endsWith("/domain") || call.init.method === "POST"));
+});
+
+test("Detail requires getDomain and Explorer refuses a missing advertised document", async () => {
+  const detail = host({explorer: false, publishDomain: false});
+  await assert.rejects(adapterFor(detail.fetch).getDomain("items"), /missing GET getDomain/);
+  const {fetch} = host();
+  const denied = (path, init) => path.endsWith("/domain") ? Response.json({}, {status: 403}) : fetch(path, init);
+  await assert.rejects(adapterFor(denied).getDomain("items"));
+});
+
 test("a host without explorer.v1 stays Detail-only with the unsupported list", async () => {
   const {fetch, calls} = host({explorer: false});
   const adapter = adapterFor(fetch);
@@ -96,6 +119,31 @@ test("a host without explorer.v1 stays Detail-only with the unsupported list", a
   assert.ok(!calls.some((call) => call.path.endsWith("/explorer-features")));
   await assert.rejects(adapter.execute(spa("aggregate", {groupBy: ["source.id"]})), (error) => error instanceof ExplorerIntentError && error.code === "operation_unsupported");
   await assert.rejects(adapter.export(spa("detail", {}), "csv"), /export requires/);
+});
+
+test("typed value tones and page ancestors preserve false, null and exact totals", () => {
+  const doc = features();
+  const tones = [{value: false, tone: "warning"}];
+  doc.fields = doc.fields.map(field => field.id === "active" ? {...field, value_tones: tones} : field);
+  assert.deepEqual(toExplorerV1Descriptor(doc).fields.find(f => f.id === "source.active").metadata.valueTones, tones);
+  const request = spa("aggregate", {groupBy: ["source.active", "source.id"], aggregates: [{field: "source.amount", function: "sum"}], rollup: true});
+  const {query} = planExplorerV1Query(request, doc);
+  const columns = [col("active", "boolean", "group", {field: "active"}), col("id", "integer", "group", {field: "id"}),
+    col("sum_source_amount", "decimal", "aggregate", {aggregate: "sum", field: "amount"})];
+  const envelope = result(query, columns, [[false, 2, "10"]], {
+    row_meta: [{level: 2, kind: "detail", drilldown: null}],
+    rollup_ancestors: [{level: 1, row: [false, null, "32.30"]}]
+  });
+  const convert = () => toExplorerV1Response(envelope, request, doc);
+  assert.deepEqual(convert().rollupAncestors, [{rollupLevel: 1, row: {"source.active": false, "source.id": null, sum_source_amount: "32.30"}}]);
+  assert.equal(convert().rows.length, 1);
+  envelope.data.rollup_ancestors = [{level: 2, row: [false, null, "32.30"]}];
+  assert.throws(convert, /subtotal level/);
+  envelope.data.rollup_ancestors = [{level: 1, row: [false]}];
+  assert.throws(convert, /row width/);
+  envelope.data.rollup_ancestors = [{level: 1, row: [false, null, 32.3]}];
+  columns[2].encoding = "json";
+  assert.throws(() => assertExactResultNumbers(envelope, new Map([["/data/rollup_ancestors/0/row/2", "32.300000000000001"]])), /inexact numeric/);
 });
 
 test("aggregate with rollup: group/aggregate selections, no sort, rowMeta drilldowns", async () => {

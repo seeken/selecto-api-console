@@ -301,14 +301,18 @@ function normalDecimal(text) {
 export function assertExactResultNumbers(value, numberTokens) {
   if (!numberTokens) return value;
   const data = value.data;
-  data.rows.forEach((row, i) => data.columns.forEach((column, j) => {
+  const checkRow = (row, path) => data.columns.forEach((column, j) => {
     if (!["integer", "decimal"].includes(column.type) || column.encoding !== "json") return;
-    const token = numberTokens.get(`/data/rows/${i}/${Array.isArray(row) ? j : pointerKey(column.id)}`);
+    const token = numberTokens.get(`/data/${path}/${Array.isArray(row) ? j : pointerKey(column.id)}`);
     if (token === undefined) return;
     const exact = column.type === "integer" ? /^-?(?:0|[1-9]\d*)$/.test(token) && Number.isSafeInteger(Number(token))
       : /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(token) && !/e/i.test(String(Number(token))) && normalDecimal(token) === normalDecimal(String(Number(token)));
-    if (!exact) throw new CanonicalWireError(`rows.${i}.${column.id}`, "inexact numeric lexeme; exact values require decimal-string");
-  }));
+    if (!exact) throw new CanonicalWireError(`${path.replaceAll("/", ".")}.${column.id}`, "inexact numeric lexeme; exact values require decimal-string");
+  });
+  data.rows.forEach((row, i) => checkRow(row, `rows/${i}`));
+  if (data.format === "selecto.explorer-query-result") {
+    data.rollup_ancestors?.forEach(({row}, i) => checkRow(row, `rollup_ancestors/${i}/row`));
+  }
   return value;
 }
 
@@ -1041,7 +1045,7 @@ export function assertExplorerResult(value, {features, query = {}, requestId} = 
   if (rowFormat !== (query.row_format ?? "arrays")) throw new CanonicalWireError("response.data.row_format", "does not match request");
   const rows = array(data.rows, "response.data.rows");
   const cell = (row, column, j) => rowFormat === "arrays" ? row[j] : row[column.id];
-  rows.forEach((row, i) => {
+  const validateRow = (row, i) => {
     if (rowFormat === "arrays") { if (!Array.isArray(row) || row.length !== columns.length) throw new CanonicalWireError(`rows.${i}`, "row width differs from columns"); }
     else { record(row, `rows.${i}`); if (Object.keys(row).length !== ids.size || Object.keys(row).some((key) => !ids.has(key))) throw new CanonicalWireError(`rows.${i}`, "row keys differ from columns"); }
     columns.forEach((column, j) => {
@@ -1052,7 +1056,22 @@ export function assertExplorerResult(value, {features, query = {}, requestId} = 
         if (Array.isArray(child) ? child.length !== width : Object.keys(record(child, `rows.${i}.${column.id}.${k}`)).length !== width) throw new CanonicalWireError(`rows.${i}.${column.id}.${k}`, "child width differs from subtable columns");
       });
     });
-  });
+  };
+  rows.forEach(validateRow);
+  if (data.rollup_ancestors !== undefined) {
+    const ancestors = array(data.rollup_ancestors, "response.data.rollup_ancestors");
+    const depth = query.group_by?.length ?? 0;
+    if (!query.rollup || depth < 2 || ancestors.length > rows.length * (depth - 1)) {
+      throw new CanonicalWireError("rollup_ancestors", "expected only parents of visible rollup rows");
+    }
+    ancestors.forEach((entry, i) => {
+      const path = `rollup_ancestors.${i}`;
+      record(entry, path);
+      const level = integer(entry.level, path + ".level");
+      if (level < 1 || level >= depth) throw new CanonicalWireError(path, "expected a subtotal level");
+      validateRow(entry.row, path);
+    });
+  }
   if (integer(data.row_count, "response.data.row_count") !== rows.length) throw new CanonicalWireError("row_count", "differs from returned rows");
   record(data.page, "response.data.page");
   integer(data.page.limit, "page.limit"); integer(data.page.offset, "page.offset"); bool(data.page.has_more, "page.has_more");
