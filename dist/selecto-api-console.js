@@ -7772,7 +7772,11 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         const id = target.closest("[data-order-id]").dataset.orderId;
         return this.aggregateChanged(state => {
           const order = state.orders.find(order => order.id === id);
-          if (order) order[target.matches("[data-sac-order-field]") ? "field" : "direction"] = target.value;
+          if (!order) return;
+          if (target.matches("[data-sac-order-field]")) {
+            this.aggregateAliasOwners?.delete(order);
+            order.field = target.value;
+          } else order.direction = target.value;
         });
       }
       if (target.closest?.("[data-filter-id]")?.dataset.filterProfile === "aggregate") return this.aggregateFilterEdit(target);
@@ -8576,9 +8580,14 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       this.aggregateChanged(state => {
         delete state.pivotInputError;
         if (name === "pivot-column") {
-          if (!target.value) {delete state.pivot; return;}
-          if (state.pivot) state.pivot.column = target.value; else state.pivot = {column:target.value};
+          if (state.pivot?.column === target.value) return;
           delete state.pivotChoices;
+          delete state.pivotInput;
+          if (!target.value) {delete state.pivot; return;}
+          const pivot = state.pivot ??= {};
+          pivot.column = target.value;
+          delete pivot.value_order;
+          if (Array.isArray(pivot.values)) pivot.values = [];
         } else if (!state.pivot) return;
         else if (name === "pivot-mode") {
           state.pivotChoices = choices;
@@ -8589,8 +8598,10 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           const value = choices[Number(target.dataset.index)], type = this.aggregatePivotField()?.type;
           state.pivotChoices = choices;
           state.pivot.values = target.checked ? [...state.pivot.values, value] : state.pivot.values.filter(v => this.aggregatePivotValueKey(v, type) !== this.aggregatePivotValueKey(value, type));
-        } else if (name === "pivot-top-measure") state.pivot.top.measure = target.value;
-        else if (name === "pivot-top-order") state.pivot.top.order = target.value;
+        } else if (name === "pivot-top-measure") {
+          this.aggregateAliasOwners?.delete(state.pivot.top);
+          state.pivot.top.measure = target.value;
+        } else if (name === "pivot-top-order") state.pivot.top.order = target.value;
         else if (name === "pivot-other") state.pivot.other = target.checked;
         else if (name === "pivot-totals") state.pivot.totals = target.checked;
       });

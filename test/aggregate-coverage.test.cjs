@@ -443,3 +443,49 @@ for (const operation of ["remove owner", "retarget", "discard edit"]) {
     assert.equal(exported(x).query.pivot.top.measure, "replacement");
   }));
 }
+
+for (const reference of ["rank", "order"]) {
+  test("explicitly reselecting a reused alias retains the " + reference, () => withDOM(async () => {
+    const x = await instance({hash: hashFor(withQuery({rollup: false,
+      ...(reference === "order" ? {order_by: [{field: "count", direction: "desc"}]} :
+        {pivot: {column: "channel", top: {limit: 2, measure: "count"}}})
+    }))});
+    const select = value => {
+      if (reference === "rank") return control(x, "pivot-top-measure", value);
+      const target = x.root.querySelector("[data-sac-order-field]");
+      target.value = value;
+      x.console.onChange({target});
+    };
+    rename(x, 1, "sum");
+    select("sum");
+    x.console.aggregateAction({dataset: {sacAggregateAction: "aggregate-remove", index: "0"}});
+    x.console.aggregateAction({dataset: {sacAggregateAction: "aggregate-add"}});
+    assert.deepEqual(x.console.aggregateMeasureIds(), ["sum", "count"]);
+    select("count");
+    assert.equal(x.node("run").disabled, false);
+    x.console.aggregateAction({dataset: {sacAggregateAction: "aggregate-down", index: "0"}});
+    assert.equal(x.node("run").disabled, false);
+    const query = exported(x).query;
+    if (reference === "rank") assert.equal(query.pivot.top.measure, "count");
+    else assert.deepEqual(query.order_by, [{field: "count", direction: "desc"}]);
+  }));
+}
+
+test("changing pivot columns discards values and custom order specific to the old column", () => withDOM(async () => {
+  const x = await instance({hash: hashFor(withQuery({rollup: false,
+    pivot: {column: "channel", values: ["open", "done"], value_order: ["done", "open"]}
+  }))});
+  control(x, "pivot-column", "channel");
+  assert.deepEqual(exported(x).query.pivot.values, ["open", "done"]);
+  control(x, "pivot-value-input", "unsaved");
+  control(x, "pivot-column", "region");
+  assert.equal(x.console.aggregateState.pivotInput, undefined);
+  const pivot = x.console.aggregateState.pivot;
+  assert.equal(pivot.column, "region");
+  assert.deepEqual(pivot.values, []);
+  assert.equal(pivot.value_order, undefined);
+  assert.equal(x.node("run").disabled, true);
+  control(x, "pivot-value-input", "north");
+  x.console.aggregateAction({dataset: {sacAggregateAction: "pivot-add-value"}});
+  assert.deepEqual(exported(x).query.pivot, {column: "region", values: ["north"]});
+}));
