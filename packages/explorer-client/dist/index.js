@@ -70,6 +70,10 @@ export function assertExplorerRequestSupported(domain, request) {
     if (config.groupFormat === "text_prefix") requireFeature("group.text_prefix", `request.state.groupConfigs.${id}`);
     if (config.groupFormat) requireFeature(config.groupFormat.includes("bucket") ? "group.buckets" : "group.formats", `request.state.groupConfigs.${id}`);
   }
+  if (state.graph?.measures !== undefined && !Array.isArray(state.graph.measures))
+    refuse("request.state.graph.measures", "expected an array", "invalid_query");
+  if (request.view !== "graph" && state.graph?.measures?.length)
+    refuse("request.state.graph.measures", "graph measures require Graph view", "invalid_query");
   for (const [i, measure] of (state.graph?.measures ?? []).entries()) {
     if (measure?.transform && measure.transform.type !== "none") requireFeature("graph.series_planning", `request.state.graph.measures.${i}.transform`);
   }
@@ -432,7 +436,8 @@ function hasAdditiveGraphV1(graph) {
 }
 
 function validateExplorerV1Graph(graph, groupIds, measureCount) {
-  record(graph, "request.state.graph");
+  keys(graph, ["chartType", "showTable", "valueScale", "xScale", "showValues", "relativeMultiplier",
+    "seriesGroup", "colorBy", "patternBy", "colorPalette", "referenceLines", "measures"], "request.state.graph");
   const chartType = graph.chartType ?? "bar";
   if (typeof chartType !== "string" || !explorerGraphChartTypes.has(chartType)) refuse("request.state.graph.chartType", "unsupported chart type", "invalid_query");
   if (graph.showTable !== undefined && typeof graph.showTable !== "boolean") refuse("request.state.graph.showTable", "expected a boolean", "invalid_query");
@@ -495,6 +500,9 @@ function validateExplorerV1Graph(graph, groupIds, measureCount) {
     if (!Array.isArray(graph.measures)) refuse("request.state.graph.measures", "expected an array", "invalid_query");
     if (graph.measures.length > measureCount) refuse("request.state.graph.measures", "graph measures cannot exceed selected aggregates", "invalid_query");
     const seenIds = new Set();
+    for (let i = 0; i < measureCount; i++) {
+      if (graph.measures[i]?.seriesId === undefined) seenIds.add("series_" + (i + 1));
+    }
     measures = graph.measures.map((measure, i) => {
       const path = `request.state.graph.measures.${i}`;
       keys(measure, ["seriesId", "chartType", "axis", "stack", "color", "transform"], path);
@@ -561,7 +569,19 @@ function synthesizeExplorerGraph(plan, columns, rows) {
   const stylingFields = new Set([colorBy, patternBy].filter(Boolean));
   const nonBreakout = plan.groupIds.filter((id) => id !== breakout);
   const labelAxes = nonBreakout.filter((id) => !stylingFields.has(id));
-  const labelFields = labelAxes.length > 0 ? labelAxes : nonBreakout;
+  // A compact axis is safe only if each label has a single style across all series.
+  let labelFields = nonBreakout;
+  if (labelAxes.length && stylingFields.size) {
+    const styles = new Map();
+    const ambiguous = rows.some(row => {
+      const key = JSON.stringify(labelAxes.map(id => row[id]));
+      const style = JSON.stringify(Array.from(stylingFields, id => row[id]));
+      if (styles.has(key)) return styles.get(key) !== style;
+      styles.set(key, style);
+      return false;
+    });
+    if (!ambiguous) labelFields = labelAxes;
+  }
   const textOf = (value) => value === null || value === undefined ? "" : String(value);
   const axisKeyOf = (row) => JSON.stringify(labelFields.map((id) => row[id]));
 
@@ -580,6 +600,7 @@ function synthesizeExplorerGraph(plan, columns, rows) {
       axisKeys.push(aKey);
       axisRows.push(row);
     }
+    let cellKey = aKey;
     if (breakout) {
       const gVal = row[breakout];
       const gKey = JSON.stringify(gVal);
@@ -588,11 +609,10 @@ function synthesizeExplorerGraph(plan, columns, rows) {
         groupKeys.push(gKey);
         groupValues.push(gVal);
       }
-      const cellKey = `${aKey}\u0000${gKey}`;
-      if (!cellIndex.has(cellKey)) cellIndex.set(cellKey, rowIndex);
-    } else if (!cellIndex.has(aKey)) {
-      cellIndex.set(aKey, rowIndex);
+      cellKey = aKey + "\u0000" + gKey;
     }
+    if (cellIndex.has(cellKey)) refuse("result.rows", "duplicate graph cell for the selected groups");
+    cellIndex.set(cellKey, rowIndex);
   });
 
   const labels = axisRows.map((row) => labelFields.length ? labelFields.map((id) => textOf(row[id])).join(" · ") : "");
@@ -1095,8 +1115,9 @@ function planExplorerV1(request, features, options) {
       .filter((order) => order.wire !== null)
       .slice(0, limits.max_orders)
       .map((order) => ({field: order.wire, direction: order.direction}));
-    if (view === "graph" && hasAdditiveGraphV1(state.graph)) {
-      graphSpec = validateExplorerV1Graph(state.graph, groupIds, columns.filter((column) => column.kind === "aggregate").length);
+    if (view === "graph" && state.graph != null) {
+      const spec = validateExplorerV1Graph(state.graph, groupIds, columns.filter((column) => column.kind === "aggregate").length);
+      if (hasAdditiveGraphV1(state.graph)) graphSpec = spec;
     }
     if (groupBy.length) {
       if (rollup) query.rollup = true;

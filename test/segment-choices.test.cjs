@@ -204,3 +204,11 @@ test("request copy and cURL serialize all chooser overrides in plain and remote 
     }
   } finally { global.window = previousWindow; }
 });
+
+test("only a published choice contributes a default segment", () => {
+  const console = instance();
+  for (const value of [null, "", "unpublished"]) {
+    console.domain.query_library.segment_picker_groups.pdf.default = value;
+    assert.deepEqual(console.effectiveSegmentIds(), []);
+  }
+});

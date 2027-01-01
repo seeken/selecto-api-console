@@ -643,3 +643,47 @@ test("canonical graph validates colorBy, patternBy, colorPalette, referenceLines
   // Server-side transform is still refused when graph.series_planning is unsupported
   assert.throws(() => planExplorerV1Query(baseGraph({measures: [{chartType: "line", transform: {type: "running_total"}}]}), doc), /Host-planned graph series/);
 });
+
+test("styled graph groups retain every distinct aggregate and refuse duplicate cells", async () => {
+  const rows = [["East", true, "12.50"], ["East", false, "24.00"]];
+  const {fetch} = host({answer: body => Response.json(result(body.query, [
+    col("name", "string", "group", {field: "name"}),
+    col("active", "boolean", "group", {field: "active"}),
+    col("sum_source_amount", "decimal", "aggregate", {aggregate: "sum", field: "amount"})
+  ], rows, {total_count: 2, row_meta: rows.map(([value]) => ({
+    level: 2, kind: "detail", drilldown: {column: "name", filters: [{field: "name", op: "eq", value}]}
+  }))}))});
+  const request = spa("graph", {
+    groupBy: ["source.name", "source.active"],
+    aggregates: [{field: "source.amount", function: "sum"}],
+    graph: {colorBy: "source.active", patternBy: "source.active"}
+  });
+  const {graph} = await adapterFor(fetch).execute(request);
+  assert.deepEqual(graph.labelFields, ["source.name", "source.active"]);
+  assert.deepEqual(graph.labels, ["East · true", "East · false"]);
+  assert.deepEqual(graph.pointPatterns, ["hatch", null]);
+  assert.deepEqual(graph.series[0].rows, [0, 1]);
+  assert.deepEqual(graph.series[0].values, [12.5, 24]);
+  assert.deepEqual(graph.series[0].rawValues, ["12.50", "24.00"]);
+  rows[1][1] = true;
+  await assert.rejects(adapterFor(fetch).execute(request), /duplicate graph cell/);
+});
+
+test("graph planning rejects unknown options with or without additive styling", () => {
+  for (const graph of [{unexpected: true}, {showValues: true, unexpected: true}]) {
+    assert.throws(() => planExplorerV1Query(spa("graph", {
+      groupBy: ["source.name"], aggregates: [{field: "source.amount", function: "sum"}], graph
+    }), features()), /unexpected/);
+  }
+});
+
+test("graph options cannot bypass validation or overwrite generated series IDs", () => {
+  const state = {groupBy: ["source.name"], aggregates: [
+    {field: "source.amount", function: "sum"}, {field: "source.amount", function: "avg"}]};
+  const plan = (measures, view = "graph") => planExplorerV1Query(spa(view, {...state, graph: {measures}}), features());
+  assert.throws(() => plan([{seriesId: "series_2"}]), /duplicate seriesId/);
+  assert.throws(() => plan([{}, {seriesId: "series_1"}]), /duplicate seriesId/);
+  assert.throws(() => plan([{chartType: "bar"}], "aggregate"), /graph/i);
+  assert.throws(() => plan([null]), /object/);
+  assert.throws(() => plan([{}, {}, {}]), /exceed/);
+});

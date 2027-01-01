@@ -328,3 +328,14 @@ test('aggregate paging uses Explorer page metadata, preserves POST with a retain
   await x.console.goToPage('previous');assert.equal(posts.at(-1).body.query.offset,undefined);assert.equal(x.console.aggregateState.offset,0);
   x.console.onInput({target:x.node('request')});await x.console.goToPage('next');assert.equal(posts.length,3);
 }));
+
+test("already grouped uses the published field ID even when the database path differs", () => withDOM(async () => {
+  const doc = features();
+  doc.fields.find(field => field.id === "category").path = "category_name";
+  const x = await instance({featureResponse: doc});
+  await x.choose("aggregate");
+  group(x, "category");
+  const button = x.node("group-list").querySelector('[data-sac-add-group="category"]');
+  assert.equal(button.disabled, true);
+  assert.match(button["aria-label"], /already grouped/);
+}));

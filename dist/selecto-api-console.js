@@ -865,7 +865,7 @@ function assertNestedDetailError(value,context,status) {
 }
 function assertNestedDetailResult(value,{query,features,context,numberTokens,pinDomain=true}={}) {
   assertNestedDetailQuery(query,features);assertNestedContext(context,features);exactKeys(value,["ok","data","meta"],"nested.response");if(value.ok!==true)throw new CanonicalWireError("nested.response","success required");nestedEcho(value.meta,context,true);
-  const d=value.data;exactKeys(d,["format","format_version","domain","columns","rows","row_count","page","row_format","subtables"],"nested.data");format(d,"selecto.remote-query-result","nested.data");exactKeys(d.domain,["fingerprint"],"nested.data.domain");nonEmptyString(d.domain.fingerprint,"nested.data.domain.fingerprint");if(pinDomain && d.domain.fingerprint!==context.fingerprint)throw new CanonicalWireError("nested.data.domain","fingerprint drift");
+  const d=value.data;exactKeys(d,["format","format_version","domain","columns","rows","row_count","page","row_format","subtables"],"nested.data");format(d,"selecto.remote-query-result","nested.data");exactKeys(d.domain,["fingerprint"],"nested.data.domain");nonEmptyString(d.domain.fingerprint,"nested.data.domain.fingerprint");if((pinDomain !== false || features.supports.optional_domain_pin !== true) && d.domain.fingerprint!==context.fingerprint)throw new CanonicalWireError("nested.data.domain","fingerprint drift");
   const lexical=(path)=>{const t=numberTokens?.get(path);if(t!==undefined&&!/^(?:0|[1-9]\d*)$/.test(t))throw new CanonicalWireError(path,"lexical integer required");};
   for(const path of ["/data/format_version","/data/row_count","/data/page/limit","/data/page/offset","/data/subtables/"+features.collections[0].result_id+"/limit"])lexical(path);
   const collection=features.collections[0],children=nestedSelection(query.select,features);const roots=new Map(features.root_fields.map(f=>[f.path,f]));
@@ -1182,6 +1182,10 @@ function assertExplorerRequestSupported(domain, request) {
     if (config.groupFormat === "text_prefix") requireFeature("group.text_prefix", `request.state.groupConfigs.${id}`);
     if (config.groupFormat) requireFeature(config.groupFormat.includes("bucket") ? "group.buckets" : "group.formats", `request.state.groupConfigs.${id}`);
   }
+  if (state.graph?.measures !== undefined && !Array.isArray(state.graph.measures))
+    refuse("request.state.graph.measures", "expected an array", "invalid_query");
+  if (request.view !== "graph" && state.graph?.measures?.length)
+    refuse("request.state.graph.measures", "graph measures require Graph view", "invalid_query");
   for (const [i, measure] of (state.graph?.measures ?? []).entries()) {
     if (measure?.transform && measure.transform.type !== "none") requireFeature("graph.series_planning", `request.state.graph.measures.${i}.transform`);
   }
@@ -1544,7 +1548,8 @@ function hasAdditiveGraphV1(graph) {
 }
 
 function validateExplorerV1Graph(graph, groupIds, measureCount) {
-  record(graph, "request.state.graph");
+  keys(graph, ["chartType", "showTable", "valueScale", "xScale", "showValues", "relativeMultiplier",
+    "seriesGroup", "colorBy", "patternBy", "colorPalette", "referenceLines", "measures"], "request.state.graph");
   const chartType = graph.chartType ?? "bar";
   if (typeof chartType !== "string" || !explorerGraphChartTypes.has(chartType)) refuse("request.state.graph.chartType", "unsupported chart type", "invalid_query");
   if (graph.showTable !== undefined && typeof graph.showTable !== "boolean") refuse("request.state.graph.showTable", "expected a boolean", "invalid_query");
@@ -1607,6 +1612,9 @@ function validateExplorerV1Graph(graph, groupIds, measureCount) {
     if (!Array.isArray(graph.measures)) refuse("request.state.graph.measures", "expected an array", "invalid_query");
     if (graph.measures.length > measureCount) refuse("request.state.graph.measures", "graph measures cannot exceed selected aggregates", "invalid_query");
     const seenIds = new Set();
+    for (let i = 0; i < measureCount; i++) {
+      if (graph.measures[i]?.seriesId === undefined) seenIds.add("series_" + (i + 1));
+    }
     measures = graph.measures.map((measure, i) => {
       const path = `request.state.graph.measures.${i}`;
       keys(measure, ["seriesId", "chartType", "axis", "stack", "color", "transform"], path);
@@ -1673,7 +1681,19 @@ function synthesizeExplorerGraph(plan, columns, rows) {
   const stylingFields = new Set([colorBy, patternBy].filter(Boolean));
   const nonBreakout = plan.groupIds.filter((id) => id !== breakout);
   const labelAxes = nonBreakout.filter((id) => !stylingFields.has(id));
-  const labelFields = labelAxes.length > 0 ? labelAxes : nonBreakout;
+  // A compact axis is safe only if each label has a single style across all series.
+  let labelFields = nonBreakout;
+  if (labelAxes.length && stylingFields.size) {
+    const styles = new Map();
+    const ambiguous = rows.some(row => {
+      const key = JSON.stringify(labelAxes.map(id => row[id]));
+      const style = JSON.stringify(Array.from(stylingFields, id => row[id]));
+      if (styles.has(key)) return styles.get(key) !== style;
+      styles.set(key, style);
+      return false;
+    });
+    if (!ambiguous) labelFields = labelAxes;
+  }
   const textOf = (value) => value === null || value === undefined ? "" : String(value);
   const axisKeyOf = (row) => JSON.stringify(labelFields.map((id) => row[id]));
 
@@ -1692,6 +1712,7 @@ function synthesizeExplorerGraph(plan, columns, rows) {
       axisKeys.push(aKey);
       axisRows.push(row);
     }
+    let cellKey = aKey;
     if (breakout) {
       const gVal = row[breakout];
       const gKey = JSON.stringify(gVal);
@@ -1700,11 +1721,10 @@ function synthesizeExplorerGraph(plan, columns, rows) {
         groupKeys.push(gKey);
         groupValues.push(gVal);
       }
-      const cellKey = `${aKey}\u0000${gKey}`;
-      if (!cellIndex.has(cellKey)) cellIndex.set(cellKey, rowIndex);
-    } else if (!cellIndex.has(aKey)) {
-      cellIndex.set(aKey, rowIndex);
+      cellKey = aKey + "\u0000" + gKey;
     }
+    if (cellIndex.has(cellKey)) refuse("result.rows", "duplicate graph cell for the selected groups");
+    cellIndex.set(cellKey, rowIndex);
   });
 
   const labels = axisRows.map((row) => labelFields.length ? labelFields.map((id) => textOf(row[id])).join(" · ") : "");
@@ -2207,8 +2227,9 @@ function planExplorerV1(request, features, options) {
       .filter((order) => order.wire !== null)
       .slice(0, limits.max_orders)
       .map((order) => ({field: order.wire, direction: order.direction}));
-    if (view === "graph" && hasAdditiveGraphV1(state.graph)) {
-      graphSpec = validateExplorerV1Graph(state.graph, groupIds, columns.filter((column) => column.kind === "aggregate").length);
+    if (view === "graph" && state.graph != null) {
+      const spec = validateExplorerV1Graph(state.graph, groupIds, columns.filter((column) => column.kind === "aggregate").length);
+      if (hasAdditiveGraphV1(state.graph)) graphSpec = spec;
     }
     if (groupBy.length) {
       if (rollup) query.rollup = true;
@@ -4164,7 +4185,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         if (Object.hasOwn(state.segmentChoices || {}, group.id)) {
           ids = ids.filter((id) => !belongs(id));
           if (state.segmentChoices[group.id]) ids.push(state.segmentChoices[group.id]);
-        } else if (!ids.some(belongs) && group.default !== undefined
+        } else if (!ids.some(belongs) && group.default && belongs(group.default)
             && (!group.defaultViews || group.defaultViews.includes("detail"))) {
           ids.push(group.default);
         }
@@ -5109,8 +5130,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           if (kind === "group") { button.dataset.sacAddGroup = field.id; button.disabled = selected.has(field.id); }
           else if (kind === "field") button.dataset.sacAddField = field.path;
           else button.dataset.sacAddFilter = field.path;
-          if (selected.has(field.path)) {
-            markPicked(button, field.path, tones);
+          const fieldKey = kind === "group" ? field.id : field.path;
+          if (selected.has(fieldKey)) {
+            markPicked(button, fieldKey, tones);
             button.setAttribute("aria-label", kind === "group" ? `${field.label} already grouped` : `Add another ${field.label} ${kind === "field" ? "column" : "filter"}`);
           }
           const copy = element("span");
@@ -5622,9 +5644,18 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     supportsOptionalDomainPin(profile = this.queryProfile) {
-      if (profile === "aggregate") return this.aggregateFeatures?.supports.optional_domain_pin === true;
-      if (profile === "nested") return this.nestedDetailContext?.features.supports.optional_domain_pin === true;
+      if (profile === "aggregate") return this.aggregateFeatures?.supports?.optional_domain_pin === true;
+      if (profile === "nested") return this.nestedDetailContext?.features?.supports?.optional_domain_pin === true;
       return profile === "flat" && this.remoteMode && this.manifest?.query_capabilities?.optional_domain_pin === true;
+    }
+
+    matchesPinEnvelope(payload) {
+      const format = this.queryProfile === "aggregate" ? "selecto.explorer-query" : "selecto.remote-query";
+      return payload.format === format && payload.format_version === 1;
+    }
+
+    flatRequestPinned(payload) {
+      return Object.hasOwn(payload, "domain") || Object.hasOwn(payload, "publication") || payload.version === 2;
     }
 
     pinsDomain(profile = this.queryProfile) {
@@ -5934,7 +5965,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       if (payload.format === "selecto.remote-query" && (this.queryProfile === "nested"
           || this.nestedDetailContext && payload.query?.select?.some(Array.isArray))) return this.loadNestedPayload(payload);
       const converted = this.chooserStateFromPayload(payload);
-      (this.pinDomains ??= {}).flat = Object.hasOwn(payload, "domain") || Object.hasOwn(payload, "publication") || payload.version === 2;
+      (this.pinDomains ??= {}).flat = this.flatRequestPinned(payload);
       Object.assign(this.state, converted.draft, {rawDirty: false});
       this.nextSelectedFieldId = converted.counters.selectedId;
       this.nextFilterId = converted.counters.filterId;
@@ -7710,7 +7741,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         const editor = this.root.querySelector("[data-sac-request]");
         try {
           const request = global.SelectoCanonicalClient.parseStrictJSON(editor.value);
-          if (!["selecto.remote-query", "selecto.explorer-query"].includes(request.format)) throw new Error("Load an envelope into the chooser before changing its pins.");
+          if (!this.matchesPinEnvelope(request)) throw new Error("Load a matching envelope into the chooser before changing its pins.");
           (this.pinDomains ??= {})[this.queryProfile] = target.checked;
           if (target.checked) {
             const features = this.queryProfile === "aggregate" ? this.aggregateFeatures : this.nestedDetailContext?.features;
@@ -7988,7 +8019,10 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       if (target.matches("[data-sac-request]")) {
         try {
           const payload = global.SelectoCanonicalClient.parseStrictJSON(target.value);
-          if (["selecto.remote-query", "selecto.explorer-query"].includes(payload.format)) {
+          if (this.queryProfile === "flat" && (payload.schema === "selecto.spa.query-request/v1" || payload.version === 2 && payload.domainId)) {
+            (this.pinDomains ??= {}).flat = this.flatRequestPinned(payload);
+            this.renderDomainPin();
+          } else if (this.matchesPinEnvelope(payload)) {
             (this.pinDomains ??= {})[this.queryProfile] = Object.hasOwn(payload, "domain") || Object.hasOwn(payload, "features");
             this.renderDomainPin();
           }
@@ -8157,12 +8191,14 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           }
           response = {status:200,statusText:"OK",ok:true};
         } else if (this.remoteMode) {
-          if (request.domain && this.explorerClient && this.explorerMetadata) {
+          // Snapshot conversion drops version, so capture publication intent before translating it.
+          const pin = this.flatRequestPinned(request) || this.pinsDomain("flat");
+          if (pin && this.explorerClient && this.explorerMetadata) {
             const descriptor = await this.explorerClient.getDomain(this.explorerMetadata.domain.id);
             if (descriptor.release.fingerprint !== this.manifest.domain.fingerprint || descriptor.release.id !== this.explorerMetadata.domain.publication) throw new Error("Publication changed; retain the request and reload.");
           }
           let query;
-          let fingerprint = this.pinsDomain("flat") ? this.manifest.domain.fingerprint : undefined;
+          let fingerprint = pin ? this.manifest.domain.fingerprint : undefined;
           let requestId;
           if (request.version === 2 && request.domainId) request = global.SelectoExplorerClient.flatSnapshotToRequest(request);
           if (request.schema === "selecto.spa.query-request/v1") {
@@ -8175,7 +8211,10 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
               global.SelectoCanonicalClient.keys(request.domain, ["fingerprint"], "request.domain");
               fingerprint = request.domain.fingerprint;
               if (typeof fingerprint !== "string" || !fingerprint) throw new Error("A supplied domain pin needs a fingerprint.");
-            } else fingerprint = undefined;
+            } else {
+              if (!this.supportsOptionalDomainPin("flat")) throw new Error("This host requires a domain pin.");
+              fingerprint = undefined;
+            }
             query = request.query;
             requestId = request.request_id;
           } else {
@@ -8269,8 +8308,14 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           }
           return {...field, ...fieldSection(field.id, leafLabel, joins)};
         };
-        this.aggregateFeatures = {...document, fields: document.fields.map(decorate)};
-        this.aggregateFeatures.retargets = this.aggregateTargets().map(target => ({...target, fields: target.fields.map(decorate)}));
+        const targets = this.aggregateTargets(document);
+        const invalidLabel = field => field.label != null && typeof field.label !== "string";
+        if (document.fields.some(invalidLabel) || targets.some(target => invalidLabel(target) || target.fields.some(invalidLabel))) {
+          this.aggregateAvailabilityError = "Aggregates unavailable: invalid or unsupported features.";
+          return;
+        }
+        const retargets = targets.map(target => ({...target, fields: target.fields.map(decorate)}));
+        this.aggregateFeatures = {...document, fields: document.fields.map(decorate), retargets};
         this.aggregateQueryPath = query.path;
       } catch (_error) {
         this.aggregateAvailabilityError = "Aggregates unavailable: features could not be fetched.";
@@ -8289,9 +8334,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       }
     }
 
-    aggregateTargets() {
-      if (this.aggregateFeatures?.supports?.retarget !== true) return [];
-      return (Array.isArray(this.aggregateFeatures.retargets) ? this.aggregateFeatures.retargets : []).filter(target =>
+    aggregateTargets(features = this.aggregateFeatures) {
+      if (features?.supports?.retarget !== true) return [];
+      return (Array.isArray(features.retargets) ? features.retargets : []).filter(target =>
         isPlainObject(target) && typeof target.path === "string" && target.path && Array.isArray(target.fields)
         && target.fields.every(field => isPlainObject(field) && typeof field.id === "string" && typeof field.path === "string"));
     }
@@ -8385,8 +8430,14 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         const significant = digits.replace(/0+$/, ""), power = Number(exponent) - fraction.length + digits.length - significant.length;
         return `${integer.startsWith("-") ? "-" : ""}${significant}e${power}`;
       }
-      if (type === "naive_datetime" && typeof value === "string") return JSON.stringify(value.slice(0, 19).replace("T", " "));
-      if (type === "utc_datetime" && typeof value === "string" && Number.isFinite(Date.parse(value))) return new Date(value).toISOString().slice(0, 19) + "Z";
+      if ((type === "naive_datetime" || type === "utc_datetime") && typeof value === "string") {
+        // Normalize the offset at whole-second precision. Date alone drops sub-millisecond digits.
+        const fraction = value.match(/\.(\d+)/)?.[1].replace(/0+$/, "") || "";
+        const seconds = value.replace(/\.\d+/, "").replace(" ", "T");
+        if (type === "naive_datetime") return JSON.stringify([seconds, fraction]);
+        const instant = Date.parse(seconds);
+        if (Number.isFinite(instant)) return JSON.stringify([instant, fraction]);
+      }
       return JSON.stringify(value);
     }
 
@@ -8848,6 +8899,35 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       this.cancelQuery(); this.state.response=null; this.clearQueryResult(); this.syncAggregateRequest();
     }
 
+    renameAggregate(index, alias) {
+      const state = this.aggregateState, measure = state.aggregates[index];
+      // Keep references attached to their measure while a partially typed alias
+      // temporarily matches a different measure or group. Never serialize UI identity.
+      const owners = this.aggregateAliasOwners ??= new WeakMap();
+      const columns = state.aggregates.flatMap(item => this.aggregateMeasureIds({aggregates: [item]})
+        .map((id, position) => ({item, id, position})));
+      const next = this.aggregateMeasureIds({aggregates: [{...measure, alias}]});
+      const update = (reference, key) => {
+        const matches = columns.filter(column => column.id === reference[key]);
+        const unique = matches.length === 1 && (key === "measure" || !state.groupBy?.includes(reference[key]));
+        const owner = unique ? {...matches[0]} : owners.get(reference);
+        if (!owner || owner.id !== reference[key]) return;
+        if (owner.item === measure) reference[key] = owner.id = next[owner.position];
+        owners.set(reference, owner);
+      };
+      (state.orders || []).forEach(order => update(order, "field"));
+      if (state.pivot?.top) update(state.pivot.top, "measure");
+      measure.alias = alias;
+      const rank = this.root.querySelector('[data-sac-aggregate-control="pivot-top-measure"]');
+      if (rank) {
+        this.aggregateMeasureIds().forEach((id, i) => {
+          rank.children[i].value = id;
+          rank.children[i].textContent = id;
+        });
+        rank.value = state.pivot.top.measure;
+      }
+    }
+
     aggregateControl(target) {
       const name = target.dataset.sacAggregateControl, index = Number(target.dataset.index);
       if (name === "retarget") return this.changeAggregateTarget(target.value);
@@ -8859,22 +8939,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       if (name === "aggregate-alias" || name === "limit" || name === "offset") {
         // Typing must not rebuild the control being typed into.
         if (name === "aggregate-alias") {
-          const previous = this.aggregateState.aggregates[index].alias;
-          if (this.aggregateState.pivot?.top?.measure === previous) this.aggregateState.pivot.top.measure = target.value;
-          this.aggregateState.aggregates[index].alias = target.value;
-          (this.aggregateState.orders || []).forEach(order => {
-            if (order.field === previous) order.field = target.value;
-            else if (this.aggregateState.aggregates[index].fn === "bucket_count" && order.field.startsWith(`${previous}__bucket_`)) order.field = target.value + order.field.slice(previous.length);
-          });
-          const rankMeasure = this.root.querySelector('[data-sac-aggregate-control="pivot-top-measure"]');
-          if (rankMeasure) {
-            for (const option of rankMeasure.children) {
-              if (option.value === previous || option.value.startsWith(`${previous}__bucket_`)) {
-                option.value = target.value + option.value.slice(previous.length); option.textContent = option.value;
-              }
-            }
-            rankMeasure.value = this.aggregateState.pivot.top.measure;
-          }
+          this.renameAggregate(index, target.value);
           const orders = this.root.querySelector("[data-sac-aggregate-orders]");
           if (orders) this.renderOrders(orders, this.aggregateState.orders, this.aggregateSortFields(), false);
         }
@@ -8935,6 +9000,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         if (group) {
           state.sets = []; delete state.selectGroupOrder;
           if (action.endsWith("-remove")) {
+            if (state.pivot?.column === labelId) {
+              delete state.pivot; delete state.pivotChoices; delete state.pivotInput; delete state.pivotInputError;
+            }
             state.groupEntries = state.groupEntries?.filter(entry => entry.alias !== labelId);
             state.groupSelections = state.groupSelections?.filter(entry => entry.id !== labelId);
           }

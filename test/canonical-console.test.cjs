@@ -137,3 +137,54 @@ test("canonical flat paging reruns the bound chooser while root and manual reque
     assert.equal(console.pageInfo(changed), null, "invalid canonical pagination never falls back to chooser state");
   }
 });
+
+test("paste and Run checks the current release and pins both published Explorer forms on optional hosts", async () => {
+  const fields = {domainId: "items", view: "detail", state: {selected: ["source.id"], orderBy: [], groupBy: [], aggregates: []},
+    filters: {conjunction: "and", items: []}, page: {number: 1, size: 30}};
+  for (const request of [
+    {...fields, schema: "selecto.spa.query-request/v1", publication: {fingerprint: "fp", publication: "alpha"}},
+    {...fields, version: 2},
+  ]) {
+    const console = instance();
+    console.manifest.query_capabilities = {optional_domain_pin: true};
+    const editor = {value: JSON.stringify(request), matches: selector => selector === "[data-sac-request]"};
+    const nodes = {
+      "[data-sac-request]": editor, "[data-sac-edited]": {}, "[data-sac-run-label]": {},
+      "[data-sac-run]": {classList: {add() {}, remove() {}}}, "[data-sac-pin-domain]": {},
+      "[data-sac-domain-pin-control]": {}, "[data-sac-domain-pin-help]": {},
+    };
+    console.root.querySelector = selector => nodes[selector];
+    console.setStatus = console.setImportMessage = console.updateCurl = console.renderResponse = () => {};
+    const sent = [];
+    let release = {id: "beta", fingerprint: "fp"};
+    console.explorerClient = {getDomain: async () => ({release})};
+    console.canonicalClient = {query: async (_manifest, _query, options) => { sent.push(options); return {ok: true}; }};
+    console.onInput({target: editor});
+    assert.equal(nodes["[data-sac-pin-domain]"].checked, true);
+    await console.run();
+    assert.match(console.state.response.error.message, /Publication changed/);
+    assert.equal(sent.length, 0);
+    release = {id: "alpha", fingerprint: "fp"};
+    // Run must also derive intent directly when no input event was delivered.
+    console.pinDomains.flat = false;
+    await console.run();
+    assert.equal(sent.length, 1, console.state.response?.error?.message);
+    assert.equal(sent[0].fingerprint, "fp");
+    assert.equal(sent[0].pinDomain, true);
+  }
+});
+
+test("a raw flat envelope missing a mandatory domain pin is refused before dispatch", async () => {
+  const console = instance();
+  const nodes = {
+    "[data-sac-request]": {value: JSON.stringify({format: "selecto.remote-query", format_version: 1, query: {select: ["id"]}})},
+    "[data-sac-run]": {classList: {add() {}, remove() {}}}, "[data-sac-run-label]": {},
+  };
+  console.root.querySelector = selector => nodes[selector];
+  console.renderResponse = console.setStatus = () => {};
+  let sent = false;
+  console.canonicalClient = {query: async () => { sent = true; }};
+  await console.run();
+  assert.equal(sent, false);
+  assert.match(console.state.response.error.message, /domain pin/i);
+});

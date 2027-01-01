@@ -1511,7 +1511,7 @@
         if (Object.hasOwn(state.segmentChoices || {}, group.id)) {
           ids = ids.filter((id) => !belongs(id));
           if (state.segmentChoices[group.id]) ids.push(state.segmentChoices[group.id]);
-        } else if (!ids.some(belongs) && group.default !== undefined
+        } else if (!ids.some(belongs) && group.default && belongs(group.default)
             && (!group.defaultViews || group.defaultViews.includes("detail"))) {
           ids.push(group.default);
         }
@@ -2456,8 +2456,9 @@
           if (kind === "group") { button.dataset.sacAddGroup = field.id; button.disabled = selected.has(field.id); }
           else if (kind === "field") button.dataset.sacAddField = field.path;
           else button.dataset.sacAddFilter = field.path;
-          if (selected.has(field.path)) {
-            markPicked(button, field.path, tones);
+          const fieldKey = kind === "group" ? field.id : field.path;
+          if (selected.has(fieldKey)) {
+            markPicked(button, fieldKey, tones);
             button.setAttribute("aria-label", kind === "group" ? `${field.label} already grouped` : `Add another ${field.label} ${kind === "field" ? "column" : "filter"}`);
           }
           const copy = element("span");
@@ -2969,9 +2970,18 @@
     }
 
     supportsOptionalDomainPin(profile = this.queryProfile) {
-      if (profile === "aggregate") return this.aggregateFeatures?.supports.optional_domain_pin === true;
-      if (profile === "nested") return this.nestedDetailContext?.features.supports.optional_domain_pin === true;
+      if (profile === "aggregate") return this.aggregateFeatures?.supports?.optional_domain_pin === true;
+      if (profile === "nested") return this.nestedDetailContext?.features?.supports?.optional_domain_pin === true;
       return profile === "flat" && this.remoteMode && this.manifest?.query_capabilities?.optional_domain_pin === true;
+    }
+
+    matchesPinEnvelope(payload) {
+      const format = this.queryProfile === "aggregate" ? "selecto.explorer-query" : "selecto.remote-query";
+      return payload.format === format && payload.format_version === 1;
+    }
+
+    flatRequestPinned(payload) {
+      return Object.hasOwn(payload, "domain") || Object.hasOwn(payload, "publication") || payload.version === 2;
     }
 
     pinsDomain(profile = this.queryProfile) {
@@ -3281,7 +3291,7 @@
       if (payload.format === "selecto.remote-query" && (this.queryProfile === "nested"
           || this.nestedDetailContext && payload.query?.select?.some(Array.isArray))) return this.loadNestedPayload(payload);
       const converted = this.chooserStateFromPayload(payload);
-      (this.pinDomains ??= {}).flat = Object.hasOwn(payload, "domain") || Object.hasOwn(payload, "publication") || payload.version === 2;
+      (this.pinDomains ??= {}).flat = this.flatRequestPinned(payload);
       Object.assign(this.state, converted.draft, {rawDirty: false});
       this.nextSelectedFieldId = converted.counters.selectedId;
       this.nextFilterId = converted.counters.filterId;
@@ -5057,7 +5067,7 @@
         const editor = this.root.querySelector("[data-sac-request]");
         try {
           const request = global.SelectoCanonicalClient.parseStrictJSON(editor.value);
-          if (!["selecto.remote-query", "selecto.explorer-query"].includes(request.format)) throw new Error("Load an envelope into the chooser before changing its pins.");
+          if (!this.matchesPinEnvelope(request)) throw new Error("Load a matching envelope into the chooser before changing its pins.");
           (this.pinDomains ??= {})[this.queryProfile] = target.checked;
           if (target.checked) {
             const features = this.queryProfile === "aggregate" ? this.aggregateFeatures : this.nestedDetailContext?.features;
@@ -5335,7 +5345,10 @@
       if (target.matches("[data-sac-request]")) {
         try {
           const payload = global.SelectoCanonicalClient.parseStrictJSON(target.value);
-          if (["selecto.remote-query", "selecto.explorer-query"].includes(payload.format)) {
+          if (this.queryProfile === "flat" && (payload.schema === "selecto.spa.query-request/v1" || payload.version === 2 && payload.domainId)) {
+            (this.pinDomains ??= {}).flat = this.flatRequestPinned(payload);
+            this.renderDomainPin();
+          } else if (this.matchesPinEnvelope(payload)) {
             (this.pinDomains ??= {})[this.queryProfile] = Object.hasOwn(payload, "domain") || Object.hasOwn(payload, "features");
             this.renderDomainPin();
           }
@@ -5504,12 +5517,14 @@
           }
           response = {status:200,statusText:"OK",ok:true};
         } else if (this.remoteMode) {
-          if (request.domain && this.explorerClient && this.explorerMetadata) {
+          // Snapshot conversion drops version, so capture publication intent before translating it.
+          const pin = this.flatRequestPinned(request) || this.pinsDomain("flat");
+          if (pin && this.explorerClient && this.explorerMetadata) {
             const descriptor = await this.explorerClient.getDomain(this.explorerMetadata.domain.id);
             if (descriptor.release.fingerprint !== this.manifest.domain.fingerprint || descriptor.release.id !== this.explorerMetadata.domain.publication) throw new Error("Publication changed; retain the request and reload.");
           }
           let query;
-          let fingerprint = this.pinsDomain("flat") ? this.manifest.domain.fingerprint : undefined;
+          let fingerprint = pin ? this.manifest.domain.fingerprint : undefined;
           let requestId;
           if (request.version === 2 && request.domainId) request = global.SelectoExplorerClient.flatSnapshotToRequest(request);
           if (request.schema === "selecto.spa.query-request/v1") {
@@ -5522,7 +5537,10 @@
               global.SelectoCanonicalClient.keys(request.domain, ["fingerprint"], "request.domain");
               fingerprint = request.domain.fingerprint;
               if (typeof fingerprint !== "string" || !fingerprint) throw new Error("A supplied domain pin needs a fingerprint.");
-            } else fingerprint = undefined;
+            } else {
+              if (!this.supportsOptionalDomainPin("flat")) throw new Error("This host requires a domain pin.");
+              fingerprint = undefined;
+            }
             query = request.query;
             requestId = request.request_id;
           } else {
@@ -5616,8 +5634,14 @@
           }
           return {...field, ...fieldSection(field.id, leafLabel, joins)};
         };
-        this.aggregateFeatures = {...document, fields: document.fields.map(decorate)};
-        this.aggregateFeatures.retargets = this.aggregateTargets().map(target => ({...target, fields: target.fields.map(decorate)}));
+        const targets = this.aggregateTargets(document);
+        const invalidLabel = field => field.label != null && typeof field.label !== "string";
+        if (document.fields.some(invalidLabel) || targets.some(target => invalidLabel(target) || target.fields.some(invalidLabel))) {
+          this.aggregateAvailabilityError = "Aggregates unavailable: invalid or unsupported features.";
+          return;
+        }
+        const retargets = targets.map(target => ({...target, fields: target.fields.map(decorate)}));
+        this.aggregateFeatures = {...document, fields: document.fields.map(decorate), retargets};
         this.aggregateQueryPath = query.path;
       } catch (_error) {
         this.aggregateAvailabilityError = "Aggregates unavailable: features could not be fetched.";
@@ -5636,9 +5660,9 @@
       }
     }
 
-    aggregateTargets() {
-      if (this.aggregateFeatures?.supports?.retarget !== true) return [];
-      return (Array.isArray(this.aggregateFeatures.retargets) ? this.aggregateFeatures.retargets : []).filter(target =>
+    aggregateTargets(features = this.aggregateFeatures) {
+      if (features?.supports?.retarget !== true) return [];
+      return (Array.isArray(features.retargets) ? features.retargets : []).filter(target =>
         isPlainObject(target) && typeof target.path === "string" && target.path && Array.isArray(target.fields)
         && target.fields.every(field => isPlainObject(field) && typeof field.id === "string" && typeof field.path === "string"));
     }
@@ -5732,8 +5756,14 @@
         const significant = digits.replace(/0+$/, ""), power = Number(exponent) - fraction.length + digits.length - significant.length;
         return `${integer.startsWith("-") ? "-" : ""}${significant}e${power}`;
       }
-      if (type === "naive_datetime" && typeof value === "string") return JSON.stringify(value.slice(0, 19).replace("T", " "));
-      if (type === "utc_datetime" && typeof value === "string" && Number.isFinite(Date.parse(value))) return new Date(value).toISOString().slice(0, 19) + "Z";
+      if ((type === "naive_datetime" || type === "utc_datetime") && typeof value === "string") {
+        // Normalize the offset at whole-second precision. Date alone drops sub-millisecond digits.
+        const fraction = value.match(/\.(\d+)/)?.[1].replace(/0+$/, "") || "";
+        const seconds = value.replace(/\.\d+/, "").replace(" ", "T");
+        if (type === "naive_datetime") return JSON.stringify([seconds, fraction]);
+        const instant = Date.parse(seconds);
+        if (Number.isFinite(instant)) return JSON.stringify([instant, fraction]);
+      }
       return JSON.stringify(value);
     }
 
@@ -6195,6 +6225,35 @@
       this.cancelQuery(); this.state.response=null; this.clearQueryResult(); this.syncAggregateRequest();
     }
 
+    renameAggregate(index, alias) {
+      const state = this.aggregateState, measure = state.aggregates[index];
+      // Keep references attached to their measure while a partially typed alias
+      // temporarily matches a different measure or group. Never serialize UI identity.
+      const owners = this.aggregateAliasOwners ??= new WeakMap();
+      const columns = state.aggregates.flatMap(item => this.aggregateMeasureIds({aggregates: [item]})
+        .map((id, position) => ({item, id, position})));
+      const next = this.aggregateMeasureIds({aggregates: [{...measure, alias}]});
+      const update = (reference, key) => {
+        const matches = columns.filter(column => column.id === reference[key]);
+        const unique = matches.length === 1 && (key === "measure" || !state.groupBy?.includes(reference[key]));
+        const owner = unique ? {...matches[0]} : owners.get(reference);
+        if (!owner || owner.id !== reference[key]) return;
+        if (owner.item === measure) reference[key] = owner.id = next[owner.position];
+        owners.set(reference, owner);
+      };
+      (state.orders || []).forEach(order => update(order, "field"));
+      if (state.pivot?.top) update(state.pivot.top, "measure");
+      measure.alias = alias;
+      const rank = this.root.querySelector('[data-sac-aggregate-control="pivot-top-measure"]');
+      if (rank) {
+        this.aggregateMeasureIds().forEach((id, i) => {
+          rank.children[i].value = id;
+          rank.children[i].textContent = id;
+        });
+        rank.value = state.pivot.top.measure;
+      }
+    }
+
     aggregateControl(target) {
       const name = target.dataset.sacAggregateControl, index = Number(target.dataset.index);
       if (name === "retarget") return this.changeAggregateTarget(target.value);
@@ -6206,22 +6265,7 @@
       if (name === "aggregate-alias" || name === "limit" || name === "offset") {
         // Typing must not rebuild the control being typed into.
         if (name === "aggregate-alias") {
-          const previous = this.aggregateState.aggregates[index].alias;
-          if (this.aggregateState.pivot?.top?.measure === previous) this.aggregateState.pivot.top.measure = target.value;
-          this.aggregateState.aggregates[index].alias = target.value;
-          (this.aggregateState.orders || []).forEach(order => {
-            if (order.field === previous) order.field = target.value;
-            else if (this.aggregateState.aggregates[index].fn === "bucket_count" && order.field.startsWith(`${previous}__bucket_`)) order.field = target.value + order.field.slice(previous.length);
-          });
-          const rankMeasure = this.root.querySelector('[data-sac-aggregate-control="pivot-top-measure"]');
-          if (rankMeasure) {
-            for (const option of rankMeasure.children) {
-              if (option.value === previous || option.value.startsWith(`${previous}__bucket_`)) {
-                option.value = target.value + option.value.slice(previous.length); option.textContent = option.value;
-              }
-            }
-            rankMeasure.value = this.aggregateState.pivot.top.measure;
-          }
+          this.renameAggregate(index, target.value);
           const orders = this.root.querySelector("[data-sac-aggregate-orders]");
           if (orders) this.renderOrders(orders, this.aggregateState.orders, this.aggregateSortFields(), false);
         }
@@ -6282,6 +6326,9 @@
         if (group) {
           state.sets = []; delete state.selectGroupOrder;
           if (action.endsWith("-remove")) {
+            if (state.pivot?.column === labelId) {
+              delete state.pivot; delete state.pivotChoices; delete state.pivotInput; delete state.pivotInputError;
+            }
             state.groupEntries = state.groupEntries?.filter(entry => entry.alias !== labelId);
             state.groupSelections = state.groupSelections?.filter(entry => entry.id !== labelId);
           }

@@ -91,3 +91,33 @@ test("nested default envelopes omit pins, imports retain them, and context refus
   console.pinDomains.nested = false;
   assert.deepEqual(console.buildPayload().domain, {fingerprint: "fp"});
 });
+
+test("the pin control leaves mismatched profiles and versions untouched", () => {
+  for (const [profile, format, format_version] of [
+    ["flat", "selecto.explorer-query", 1], ["aggregate", "selecto.remote-query", 1],
+    ["flat", "selecto.remote-query", 2], ["nested", "selecto.explorer-query", 1]
+  ]) {
+    const {console, nodes} = flat();
+    console.queryProfile = profile;
+    const features = {supports: {optional_domain_pin: true}, domain: {fingerprint: "fp"}, revision: "rev"};
+    console.aggregateFeatures = features;
+    console.nestedDetailContext = {features};
+    const original = JSON.stringify({format, format_version, query: {select: ["id"]}});
+    nodes["[data-sac-request]"].value = original;
+    const checkbox = nodes["[data-sac-pin-domain]"];
+    checkbox.checked = true;
+    let refusal;
+    console.setImportMessage = message => refusal = message;
+    console.onChange({target: checkbox});
+    assert.match(refusal, /chooser/);
+    assert.equal(nodes["[data-sac-request]"].value, original);
+    assert.equal(checkbox.checked, false);
+  }
+});
+
+test("nested result validation cannot opt out of a required pin", async () => {
+  const x = (await import("../packages/canonical-client/test/nested-fixture.mjs")).fixture();
+  x.features.supports.optional_domain_pin = false;
+  x.result.data.domain.fingerprint = "changed";
+  assert.throws(() => client.assertNestedDetailResult(x.result, {...x, pinDomain: false}), /fingerprint drift/);
+});

@@ -98,6 +98,9 @@ Recursive v2 has a separate closed contract without this v1 member. Resource
 GETs expose it only if the route publishes an `as_of` query parameter. A
 response's exact `meta.as_of` echo appears beside the result as **As of …**,
 with the label and resolved `meta.as_of_date` for tokens.
+For nested Detail, a calendar date may echo the same date in both fields.
+An ISO timestamp must be echoed in `meta.as_of` alone. A separate
+`meta.as_of_date` is not accepted with a timestamp.
 
 Fields follow their published roles: a field with `filterable: false` (or
 `query_filterable: false`) is not offered as a filter, and one with

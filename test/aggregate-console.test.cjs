@@ -121,3 +121,99 @@ test("a chooser built from the bare prototype loads aggregate payloads", () => {
     domain: {fingerprint: "sha256:domain"}, features: {revision: "sha256:features"}, query});
   assert.equal(chooser.pinsDomain("aggregate"), true);
 });
+
+test("editing an alias through a collision preserves each sort and the ranked measure", () => {
+  const console = instance();
+  const state = console.aggregateState;
+  state.aggregates = [{fn: "count", alias: "sum"}, {fn: "count", alias: "x"}];
+  state.orders = [{field: "sum"}, {field: "x"}];
+  state.pivot = {top: {measure: "sum"}};
+  const rank = {children: [{value: "sum"}, {value: "x"}]};
+  console.root.querySelector = selector => selector.includes("pivot-top-measure") ? rank : null;
+  console.cancelQuery = console.clearQueryResult = console.syncAggregateRequest = () => {};
+  for (const value of ["s", "su", "sum", "sum_", "sum_2"])
+    console.aggregateControl({dataset: {sacAggregateControl: "aggregate-alias", index: "1"}, value});
+  assert.deepEqual(state.orders.map(order => order.field), ["sum", "sum_2"]);
+  assert.equal(state.pivot.top.measure, "sum");
+  assert.deepEqual(rank.children.map(option => option.value), ["sum", "sum_2"]);
+  assert.equal(rank.value, "sum");
+});
+
+test("renaming a bucket measure preserves the chosen bucket for ranking and sorting", () => {
+  const console = instance();
+  const state = console.aggregateState;
+  state.aggregates = [{fn: "bucket_count", alias: "sales", retained: {buckets: {ranges: [{}, {}]}}}];
+  state.orders = [{field: "sales__bucket_1"}, {field: "sales__bucket_2"}];
+  state.pivot = {top: {measure: "sales__bucket_2"}};
+  console.root.querySelector = () => null;
+  console.cancelQuery = console.clearQueryResult = console.syncAggregateRequest = () => {};
+  console.aggregateControl({dataset: {sacAggregateControl: "aggregate-alias", index: "0"}, value: "count"});
+  assert.deepEqual(state.orders.map(order => order.field), ["count__bucket_1", "count__bucket_2"]);
+  assert.equal(state.pivot.top.measure, "count__bucket_2");
+});
+
+test("malformed retarget labels never publish partially discovered aggregate features", async () => {
+  const console = instance();
+  console.manifest = {routes: [
+    {method: "GET", operation_id: "getExplorerFeatures", path: "/api/tasks/features"},
+    {method: "POST", operation_id: "queryExplorer", path: "/api/tasks/query"}
+  ]};
+  const doc = features();
+  doc.supports.retarget = true;
+  doc.retargets = [{path: "steps", fields: [field("steps.label", "string", {label: 23})]}];
+  console.fetchJSON = async () => doc;
+  console.domain = {source: {fields: [], columns: {}}, joins: {}};
+  await console.discoverAggregates();
+  assert.equal(console.aggregateFeatures, null);
+  assert.equal(console.aggregateQueryPath, "");
+  assert.match(console.aggregateAvailabilityError, /invalid or unsupported features/);
+});
+
+test("removing the pivot group clears its dependent draft but removing other groups preserves it", () => {
+  const console = instance(), state = console.aggregateState;
+  console.aggregateFeatures.supports.pivot = true;
+  state.groupBy = ["done", "state"];
+  state.pivot = {column: "state", values: ["open"]};
+  state.pivotChoices = ["open"];
+  state.pivotInputError = "bad value";
+  state.pivotInput = "bad";
+  console.root.querySelectorAll = () => [];
+  console.root.querySelector = () => null;
+  console.announceChooser = () => {};
+  console.aggregateChanged = change => change(state);
+  const remove = () => console.aggregateAction({dataset: {sacAggregateAction: "group-remove", index: "0"}});
+  remove();
+  assert.deepEqual(state.pivot, {column: "state", values: ["open"]});
+  remove();
+  for (const key of ["pivot", "pivotChoices", "pivotInputError", "pivotInput"]) assert.equal(Object.hasOwn(state, key), false);
+  assert.deepEqual(console.buildAggregateRequest().errors, []);
+});
+
+test("pivot timestamp keys preserve nanoseconds and deduplicate equivalent values", () => {
+  const console = instance();
+  for (const [type, suffix, equivalent] of [
+    ["naive_datetime", "", "2026-12-03 12:00:00.0100"],
+    ["utc_datetime", "Z", "2026-12-03T13:00:00.0100+01:00"]
+  ]) {
+    const key = value => {
+      assert.equal(console.aggregatePivotValueValid(value, type), true);
+      return console.aggregatePivotValueKey(value, type);
+    };
+    const base = "2026-12-03T12:00:00";
+    assert.notEqual(key(base + ".000000001" + suffix), key(base + ".000000002" + suffix));
+    assert.equal(key(base + ".01" + suffix), key(equivalent));
+    assert.equal(key(base + suffix), key(base + ".000" + suffix));
+  }
+});
+
+test("an initial group and measure name collision never binds the ranking to the group", () => {
+  const console = instance(), state = console.aggregateState;
+  state.aggregates = [{fn: "count", alias: "state"}];
+  state.groupBy = ["state", "done"];
+  state.orders = [{field: "state"}];
+  state.pivot = {column: "done", top: {measure: "state"}};
+  console.root.querySelector = () => null;
+  console.renameAggregate(0, "count");
+  assert.equal(state.orders[0].field, "state");
+  assert.equal(state.pivot.top.measure, "count");
+});
