@@ -289,21 +289,36 @@ export function createExplorerClient(options = {}) {
     return {entry, manifest, canonicalDomain:domain, metadata: assertExplorerMetadata(value, manifest, entry, domain)};
   }
   async function rootPublication(id, signal) {
-    const context = await publication(id,signal);
-    const features = await client.rootPredicateFeatures(context.manifest,signal);
-    canonical.assertRootPredicateFeatures(features,{...context,domain:context.metadata.domain});
-    return {...context,features,binding:rootPredicateBinding(features)};
+    const catalog = await client.catalog(signal);
+    const entry = catalog.domains.find((domain) => domain.id === id);
+    if (!entry) refuse("domainId", "domain is unavailable in the current publication", "operation_forbidden");
+    const manifest = await client.manifest(entry.manifest, signal);
+    if (!manifest.profiles.includes("remote_query.v2") || !manifest.routes.some((route) => route.operation_id === "getRootPredicateFeatures" && route.method === "GET") || typeof entry.explorer_metadata !== "string") {
+      refuse("manifest.profiles", "remote_query.v2 unavailable");
+    }
+    const [value, canonicalDomain, features] = await Promise.all([
+      client.metadata(entry.explorer_metadata, signal),
+      client.domain(manifest, signal),
+      client.rootPredicateFeatures(manifest, signal),
+    ]);
+    const metadata = assertExplorerMetadata(value, manifest, entry, canonicalDomain);
+    const context = {entry, manifest, canonicalDomain, metadata};
+    canonical.assertRootPredicateFeatures(features, {...context, domain: metadata.domain});
+    return {...context, features, binding: rootPredicateBinding(features)};
   }
   async function nestedPublication(id, signal) {
     try {
-    const catalog = await client.catalog(signal);
-    const entry = catalog.domains.find(domain => domain.id === id);
-    if (!entry) refuse("domainId", "domain unavailable in current publication", "operation_forbidden");
-    const manifest = await client.manifest(entry.manifest, signal);
-    const canonicalDomain = await client.domain(manifest, signal);
-    const features = await client.nestedDetailFeatures(manifest, signal);
-    canonical.assertNestedDetailFeatures(features, {entry,manifest,canonicalDomain});
-    return {entry,manifest,canonicalDomain,features,binding:nestedDetailBinding(features)};
+      const catalog = await client.catalog(signal);
+      const entry = catalog.domains.find(domain => domain.id === id);
+      if (!entry) refuse("domainId", "domain unavailable in current publication", "operation_forbidden");
+      const manifest = await client.manifest(entry.manifest, signal);
+      if (!manifest.profiles.includes("remote_query.v1") || !manifest.routes.some((route) => route.operation_id === "getNestedDetailFeatures" && route.method === "GET")) {
+        throw new CanonicalWireError("manifest.routes", "missing GET getNestedDetailFeatures");
+      }
+      const canonicalDomain = await client.domain(manifest, signal);
+      const features = await client.nestedDetailFeatures(manifest, signal);
+      canonical.assertNestedDetailFeatures(features, {entry, manifest, canonicalDomain});
+      return {entry, manifest, canonicalDomain, features, binding: nestedDetailBinding(features)};
     } catch (error) {
       if (error instanceof canonical.CanonicalHttpError && error.status === 401 && error.code === "authentication_required") throw canonical.markNestedDetailRefusal(error, "authentication-required");
       throw nestedValidationFailure(error, "nested-unavailable");

@@ -1510,21 +1510,36 @@ function createExplorerClient(options = {}) {
     return {entry, manifest, canonicalDomain:domain, metadata: assertExplorerMetadata(value, manifest, entry, domain)};
   }
   async function rootPublication(id, signal) {
-    const context = await publication(id,signal);
-    const features = await client.rootPredicateFeatures(context.manifest,signal);
-    canonical.assertRootPredicateFeatures(features,{...context,domain:context.metadata.domain});
-    return {...context,features,binding:rootPredicateBinding(features)};
+    const catalog = await client.catalog(signal);
+    const entry = catalog.domains.find((domain) => domain.id === id);
+    if (!entry) refuse("domainId", "domain is unavailable in the current publication", "operation_forbidden");
+    const manifest = await client.manifest(entry.manifest, signal);
+    if (!manifest.profiles.includes("remote_query.v2") || !manifest.routes.some((route) => route.operation_id === "getRootPredicateFeatures" && route.method === "GET") || typeof entry.explorer_metadata !== "string") {
+      refuse("manifest.profiles", "remote_query.v2 unavailable");
+    }
+    const [value, canonicalDomain, features] = await Promise.all([
+      client.metadata(entry.explorer_metadata, signal),
+      client.domain(manifest, signal),
+      client.rootPredicateFeatures(manifest, signal),
+    ]);
+    const metadata = assertExplorerMetadata(value, manifest, entry, canonicalDomain);
+    const context = {entry, manifest, canonicalDomain, metadata};
+    canonical.assertRootPredicateFeatures(features, {...context, domain: metadata.domain});
+    return {...context, features, binding: rootPredicateBinding(features)};
   }
   async function nestedPublication(id, signal) {
     try {
-    const catalog = await client.catalog(signal);
-    const entry = catalog.domains.find(domain => domain.id === id);
-    if (!entry) refuse("domainId", "domain unavailable in current publication", "operation_forbidden");
-    const manifest = await client.manifest(entry.manifest, signal);
-    const canonicalDomain = await client.domain(manifest, signal);
-    const features = await client.nestedDetailFeatures(manifest, signal);
-    canonical.assertNestedDetailFeatures(features, {entry,manifest,canonicalDomain});
-    return {entry,manifest,canonicalDomain,features,binding:nestedDetailBinding(features)};
+      const catalog = await client.catalog(signal);
+      const entry = catalog.domains.find(domain => domain.id === id);
+      if (!entry) refuse("domainId", "domain unavailable in current publication", "operation_forbidden");
+      const manifest = await client.manifest(entry.manifest, signal);
+      if (!manifest.profiles.includes("remote_query.v1") || !manifest.routes.some((route) => route.operation_id === "getNestedDetailFeatures" && route.method === "GET")) {
+        throw new CanonicalWireError("manifest.routes", "missing GET getNestedDetailFeatures");
+      }
+      const canonicalDomain = await client.domain(manifest, signal);
+      const features = await client.nestedDetailFeatures(manifest, signal);
+      canonical.assertNestedDetailFeatures(features, {entry, manifest, canonicalDomain});
+      return {entry, manifest, canonicalDomain, features, binding: nestedDetailBinding(features)};
     } catch (error) {
       if (error instanceof canonical.CanonicalHttpError && error.status === 401 && error.code === "authentication_required") throw canonical.markNestedDetailRefusal(error, "authentication-required");
       throw nestedValidationFailure(error, "nested-unavailable");
@@ -3744,7 +3759,18 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
   const GOVERNED_WRITE_PROPERTIES = [
     "operation", "assignments", "filters", "expected_count", "returning",
     "conflict_target", "upsert_update_fields", "relationships",
+    "retry_key", "row_revision",
   ];
+
+  function generateRetryKey() {
+    if (global.crypto && typeof global.crypto.randomUUID === "function") return global.crypto.randomUUID();
+    return `retry-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function formatIfMatchHeader(revision) {
+    const clean = String(revision || "").trim().replace(/^"(.*)"$/, "$1");
+    return clean ? `"${clean.replace(/["\\]/g, "")}"` : "";
+  }
 
   // A $ref's sibling keywords (OpenAPI 3.1), such as a property's own
   // description or x-selecto-examples, take precedence over its target's.
@@ -3992,10 +4018,15 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         operation: "", assignments: {}, included: {}, filters: [],
         expectedCount: 1, returning: [], conflictTarget: [], updateFields: [],
         relationships: {}, headers: {}, extensions: {},
+        retryKey: "", rowRevision: "", rowRevisionMode: "body",
         rawDirty: false,
         response: null,
       };
-      this.actionState = {id: "", targetIds: "", inputs: {}, groups: [], rawDirty: false, response: null};
+      this.actionState = {
+        id: "", targetIds: "", inputs: {}, groups: [],
+        retryKey: "", rowRevision: "", rowRevisionMode: "body", returning: [],
+        rawDirty: false, response: null, preview: null,
+      };
     }
 
     async start() {
@@ -4222,6 +4253,13 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     seedState() {
+      const pageDefault = Number(this.description?.page?.default);
+      const pageMost = Number(this.description?.page?.most);
+      if (Number.isInteger(pageDefault) && pageDefault > 0) {
+        this.state.limit = Number.isInteger(pageMost) && pageMost > 0 ? Math.min(pageDefault, pageMost) : pageDefault;
+      } else if (Number.isInteger(pageMost) && pageMost > 0) {
+        this.state.limit = Math.min(this.state.limit, pageMost);
+      }
       const defaults = Array.isArray(this.domain?.default_selected) ? this.domain.default_selected : [];
       const publicDefaults = defaults.filter((field) => this.fieldMap.has(field));
       if (publicDefaults.length) {
@@ -4304,6 +4342,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           <button type="button" data-sac-main-tab="domain">Domain</button>
           <button type="button" data-sac-main-tab="openapi">OpenAPI</button>
         </nav>
+        <div class="sac-complete-notice" role="status" data-sac-complete-notice hidden></div>
         <section data-sac-main-panel="query" class="sac-main-panel">
           <div class="sac-query-layout">
             <aside class="sac-builder">
@@ -4504,9 +4543,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
                 <div class="sac-code-heading"><span>cURL command</span><button type="button" class="sac-text-button" data-sac-copy-action-curl>Copy cURL</button></div>
                 <pre class="sac-mutation-curl" data-sac-action-curl></pre>
                 <p class="sac-help sac-curl-help" data-sac-action-curl-auth-help></p>
-                <div class="sac-run-row"><p>Inputs and target IDs are checked locally, then governed and authorized again by the server.</p><button type="button" class="sac-button sac-primary" data-sac-run-action><span>Send action</span></button></div>
+                <div class="sac-run-row"><p>Inputs and target IDs are checked locally, then governed and authorized again by the server.</p><div class="sac-run-actions"><button type="button" class="sac-button sac-secondary" data-sac-preview-action hidden><span>Preview action</span></button><button type="button" class="sac-button sac-primary" data-sac-run-action><span>Send action</span></button></div></div>
               </section>
-              <section class="sac-response-card sac-mutation-response"><div class="sac-response-heading"><div><h2>Response</h2><span class="sac-response-status" data-sac-action-status>Ready</span></div></div><pre data-sac-action-response>Choose an action, complete its form, then send it.</pre></section>
+              <section class="sac-response-card sac-mutation-response"><div class="sac-response-heading"><div><h2>Response</h2><span class="sac-response-status" data-sac-action-status>Ready</span></div></div><div class="sac-preview-summary" data-sac-action-preview-summary hidden></div><pre data-sac-action-response>Choose an action, complete its form, then send it.</pre></section>
             </section>
           </div>
         </section>
@@ -4541,6 +4580,14 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         if (tab) tab.hidden = !allowed;
       }
       this.root.querySelector("[data-sac-domain-json]").textContent = JSON.stringify(this.contractDocument(), null, 2);
+      const completeNotice = this.root.querySelector("[data-sac-complete-notice]");
+      if (completeNotice) {
+        const truncated = this.sourceKind === "description" && this.description && this.description.complete === false;
+        completeNotice.hidden = !truncated;
+        completeNotice.textContent = truncated
+          ? "This domain publishes more than 1,000 names. The caller description is truncated (complete: false); use manual JSON for omitted paths."
+          : "";
+      }
       this.root.querySelector("[data-sac-openapi-json]").textContent = JSON.stringify(this.openapi, null, 2);
       this.root.querySelector("[data-sac-curl-auth-help]").textContent = curlAuthConfiguration(this.curlAuth).help;
       this.root.querySelector("[data-sac-write-curl-auth-help]").textContent = curlAuthConfiguration(this.curlAuth).help;
@@ -4754,6 +4801,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
             name: field.path,
             label: (field.label && field.label !== field.path) ? field.label : humanize(field.path),
             type: String(field.type || "string").toLowerCase(),
+            ...(field.lookup ? {lookup: field.lookup} : {}),
             column: {
               type: field.type,
               ...(Array.isArray(field.choices) ? {options: field.choices} : {}),
@@ -4957,6 +5005,73 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       return control;
     }
 
+    buildLookupHelper({kind, fieldId, lookupSpec, forSpec}) {
+      const box = element("div", "sac-lookup-helper");
+      box.dataset.sacLookupBox = `${kind}:${fieldId}`;
+      const row = element("div", "sac-mutation-inline-row");
+      const queryInput = element("input", "");
+      queryInput.type = "search";
+      queryInput.placeholder = lookupSpec.domain
+        ? `Search ${humanize(lookupSpec.domain)}…`
+        : `Search ${humanize(fieldId)}…`;
+      queryInput.setAttribute("aria-label", `Lookup ${fieldId}`);
+      queryInput.dataset.sacLookupQuery = `${kind}:${fieldId}`;
+      const run = element("button", "sac-text-button", "Lookup");
+      run.type = "button";
+      run.dataset.sacLookupRun = `${kind}:${fieldId}`;
+      run.dataset.sacLookupKind = kind;
+      run.dataset.sacLookupField = fieldId;
+      run.dataset.sacLookupFor = JSON.stringify(forSpec);
+      row.append(queryInput, run);
+      const results = element("div", "sac-lookup-results");
+      results.dataset.sacLookupResults = `${kind}:${fieldId}`;
+      box.append(row, results);
+      return box;
+    }
+
+    async runLookupHelper(button) {
+      const kind = button.dataset.sacLookupKind;
+      const fieldId = button.dataset.sacLookupField;
+      const key = `${kind}:${fieldId}`;
+      const box = this.root.querySelector(`[data-sac-lookup-box="${key}"]`);
+      const queryInput = box && box.querySelector("[data-sac-lookup-query]");
+      const results = box && box.querySelector("[data-sac-lookup-results]");
+      if (!results) return;
+      let forSpec;
+      try {
+        forSpec = JSON.parse(button.dataset.sacLookupFor || "{}");
+      } catch (_error) {
+        return;
+      }
+      button.disabled = true;
+      results.replaceChildren(element("small", "sac-help", "Searching…"));
+      try {
+        const envelope = await this.lookupField(forSpec, queryInput ? queryInput.value : "");
+        const rows = Array.isArray(envelope?.data?.rows) ? envelope.data.rows : [];
+        results.replaceChildren();
+        if (!rows.length) {
+          results.append(element("small", "sac-help", "No matching rows."));
+          return;
+        }
+        rows.forEach((row) => {
+          const chip = element("button", "sac-lookup-chip", `${row.label ?? row.key} (${row.key})`);
+          chip.type = "button";
+          chip.dataset.sacLookupPick = key;
+          chip.dataset.sacLookupKind = kind;
+          chip.dataset.sacLookupField = fieldId;
+          chip.dataset.sacLookupKey = String(row.key);
+          results.append(chip);
+        });
+        if (envelope?.data?.has_more) {
+          results.append(element("small", "sac-help", "More matches exist — narrow search."));
+        }
+      } catch (error) {
+        results.replaceChildren(element("small", "sac-required-field", error.message || "Lookup failed."));
+      } finally {
+        button.disabled = false;
+      }
+    }
+
     renderWritePanel() {
       const container = this.root.querySelector("[data-sac-write-builder]");
       container.replaceChildren();
@@ -5034,6 +5149,15 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           });
           row.append(checkbox, copy, input);
           list.append(row);
+          const lookupSpec = field.lookup || field.column?.lookup;
+          if (this.lookupPath && lookupSpec) {
+            list.append(this.buildLookupHelper({
+              kind: "write",
+              fieldId: field.name,
+              lookupSpec,
+              forSpec: {column: field.name},
+            }));
+          }
         });
         if (!writable.length) list.append(element("p", "sac-muted", "No fields are writable for this operation."));
         container.append(list);
@@ -5107,6 +5231,39 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           Array.from(select.options).forEach((option) => (option.selected = selected.includes(option.value)));
           container.append(select);
         });
+      }
+
+      if (this.sourceKind === "description" && (this.description?.retry_key || this.writeState.retryKey)) {
+        const hours = this.description?.retry_key?.hours;
+        container.append(element("label", "sac-label", hours ? `Retry key (idempotency · ${hours}h)` : "Retry key (idempotency)"));
+        const retryRow = element("div", "sac-mutation-inline-row");
+        const retryInput = this.valueControl("text", this.writeState.retryKey, {
+          dataset: {sacWriteRetryKey: ""},
+          placeholder: "Optional UUID for safe replay",
+        });
+        const retryBtn = element("button", "sac-text-button", "Generate UUID");
+        retryBtn.type = "button";
+        retryBtn.dataset.sacGenerateWriteRetryKey = "";
+        retryRow.append(retryInput, retryBtn);
+        container.append(retryRow);
+      }
+
+      if (this.sourceKind === "description" && ["update", "delete"].includes(this.writeState.operation)) {
+        container.append(element("label", "sac-label", "Row revision (optimistic concurrency)"));
+        const revRow = element("div", "sac-mutation-inline-row");
+        const revInput = this.valueControl("text", this.writeState.rowRevision, {
+          dataset: {sacWriteRowRevision: ""},
+          placeholder: "Optional row_revision from query",
+        });
+        const revMode = element("select", "");
+        revMode.setAttribute("aria-label", "Row revision transport");
+        revMode.dataset.sacWriteRowRevisionMode = "";
+        appendOptions(revMode, [
+          {value: "body", label: "In body (row_revision)"},
+          {value: "if-match", label: "In header (If-Match)"},
+        ], this.writeState.rowRevisionMode || "body");
+        revRow.append(revInput, revMode);
+        container.append(revRow);
       }
       this.syncWriteRequest();
     }
@@ -5328,8 +5485,30 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       container.append(element("label", "sac-label", "Action"), picker);
       const action = this.selectedAction();
       if (action && action.description) container.append(element("p", "sac-help", action.description));
+      if (action && action.confirmation && action.confirmation.required) {
+        const notice = element("div", "sac-confirmation-notice");
+        notice.dataset.sacActionConfirmationNotice = "";
+        notice.append(
+          element("strong", "", "Human confirmation required"),
+          element("div", "", action.confirmation.message || "An approver must review a preview before this action executes."),
+          element("p", "", "Use Preview action first to inspect changes and obtain a confirmation token. Sending without a confirmed single-use warrant returns 428 action_confirmation_required."),
+        );
+        container.append(notice);
+      }
       const inputs = element("div", "sac-action-inputs");
       this.appendActionInputs(inputs, action && action.inputs, this.actionState.inputs);
+      if (action && action.remoteWriteV1 && this.lookupPath) {
+        this.actionInputSpecs(action.inputs).forEach((spec) => {
+          if (spec.lookup) {
+            inputs.append(this.buildLookupHelper({
+              kind: "action",
+              fieldId: spec.id,
+              lookupSpec: spec.lookup,
+              forSpec: {action: action.id, input: spec.id},
+            }));
+          }
+        });
+      }
       container.append(inputs);
 
       if (this.actionUsesGroups(action)) {
@@ -5362,13 +5541,64 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           groups.append(card);
         });
         container.append(groups);
-      } else {
+      } else if (!action || !action.remoteWriteV1 || (action.targetsSpec && Array.isArray(action.targetsSpec.key) && action.targetsSpec.key.length)) {
+        const keyName = action?.targetsSpec?.key?.[0];
+        const min = action?.targetsSpec?.min;
+        const max = action?.targetsSpec?.max;
+        const rangeHint = min !== undefined || max !== undefined
+          ? ` (${min ?? 1}${max !== undefined && max !== min ? `–${max}` : ""})`
+          : "";
         const ids = element("textarea", "");
         ids.value = this.actionState.targetIds;
-        ids.placeholder = "IDs, separated by commas or new lines";
+        ids.placeholder = keyName ? `${keyName} values, separated by commas or new lines` : "IDs, separated by commas or new lines";
         ids.dataset.sacActionTargetIds = "";
-        container.append(element("label", "sac-label", "Target IDs *"), ids);
+        container.append(element("label", "sac-label", keyName ? `Target ${keyName}s${rangeHint} *` : "Target IDs *"), ids);
       }
+
+      if (action && action.remoteWriteV1) {
+        if (this.description?.retry_key || this.actionState.retryKey) {
+          const hours = this.description?.retry_key?.hours;
+          container.append(element("label", "sac-label", hours ? `Retry key (idempotency · ${hours}h)` : "Retry key (idempotency)"));
+          const retryRow = element("div", "sac-mutation-inline-row");
+          const retryInput = this.valueControl("text", this.actionState.retryKey, {
+            dataset: {sacActionRetryKey: ""},
+            placeholder: "Optional UUID for safe replay",
+          });
+          const retryBtn = element("button", "sac-text-button", "Generate UUID");
+          retryBtn.type = "button";
+          retryBtn.dataset.sacGenerateActionRetryKey = "";
+          retryRow.append(retryInput, retryBtn);
+          container.append(retryRow);
+        }
+        if (action.targetsSpec && Array.isArray(action.targetsSpec.key) && action.targetsSpec.key.length) {
+          container.append(element("label", "sac-label", "Row revision (single target)"));
+          const revRow = element("div", "sac-mutation-inline-row");
+          const revInput = this.valueControl("text", this.actionState.rowRevision, {
+            dataset: {sacActionRowRevision: ""},
+            placeholder: "Optional row_revision from query",
+          });
+          const revMode = element("select", "");
+          revMode.setAttribute("aria-label", "Action row revision transport");
+          revMode.dataset.sacActionRowRevisionMode = "";
+          appendOptions(revMode, [
+            {value: "body", label: "On target (row_revision)"},
+            {value: "if-match", label: "In header (If-Match)"},
+          ], this.actionState.rowRevisionMode || "body");
+          revRow.append(revInput, revMode);
+          container.append(revRow);
+        }
+        if (this.rootFields().length) {
+          container.append(element("label", "sac-label", "Return fields"));
+          const returning = element("select", "");
+          returning.multiple = true;
+          returning.size = Math.min(6, Math.max(2, this.rootFields().length));
+          returning.dataset.sacActionReturning = "";
+          appendOptions(returning, this.rootFields().map((field) => ({value: field.name, label: field.label})), "");
+          Array.from(returning.options).forEach((option) => (option.selected = (this.actionState.returning || []).includes(option.value)));
+          container.append(returning);
+        }
+      }
+      this.renderActionPreviewSummary();
       this.syncActionRequest();
     }
 
@@ -5398,7 +5628,10 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       this.root.querySelector("[data-sac-row-format]").value = this.state.rowFormat;
       this.root.querySelector("[data-sac-response-format]").value = this.state.responseFormat;
       this.renderResponseFileOptions();
-      this.root.querySelector("[data-sac-limit]").value = this.state.limit;
+      const limitInput = this.root.querySelector("[data-sac-limit]");
+      const pageMost = Number(this.description?.page?.most);
+      if (Number.isInteger(pageMost) && pageMost > 0) limitInput.max = String(pageMost);
+      limitInput.value = this.state.limit;
       this.root.querySelector("[data-sac-offset]").value = this.state.offset;
       this.root.querySelector("[data-sac-timezone]").value = this.state.timezone;
       this.renderTimezone();
@@ -7309,7 +7542,8 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       const filename = format.id === "json"
         ? "" : validation.error ? `query.${format.extension}` : validation.value;
       const requestPath = filename ? pathWithDownloadFilename(path, filename) : path;
-      const url = `${window.location.origin}${requestPath}`;
+      const origin = this.origin || window.location.origin;
+      const url = `${origin}${requestPath}`;
       const command = [
         `curl -X POST ${shellEscape(url)}`,
         ...auth.args,
@@ -7325,7 +7559,8 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
 
     getCurlCommand(path) {
       const auth = curlAuthConfiguration(this.curlAuth);
-      const url = `${window.location.origin}${path}`;
+      const origin = this.origin || window.location.origin;
+      const url = `${origin}${path}`;
       return [
         `curl -X GET ${shellEscape(url)}`,
         ...auth.args,
@@ -7333,10 +7568,24 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       ].join(" \\\n");
     }
 
+    mutationHeaders(kind) {
+      const headers = kind === "write" ? Object.assign({}, this.writeState.headers || {}) : {};
+      if (kind === "write" && this.writeState.rowRevisionMode === "if-match"
+          && ["update", "delete"].includes(this.writeState.operation)) {
+        const tag = formatIfMatchHeader(this.writeState.rowRevision);
+        if (tag) headers["If-Match"] = tag;
+      }
+      if (kind === "action" && this.actionState.rowRevisionMode === "if-match") {
+        const tag = formatIfMatchHeader(this.actionState.rowRevision);
+        if (tag) headers["If-Match"] = tag;
+      }
+      return headers;
+    }
+
     updateMutationCurl(kind, path) {
       const editor = this.root.querySelector(`[data-sac-${kind}-request]`);
       const target = this.root.querySelector(`[data-sac-${kind}-curl]`);
-      const headers = kind === "write" ? this.writeState.headers : {};
+      const headers = this.mutationHeaders(kind);
       if (editor && target) target.textContent = this.curlCommand(
         path, editor.value, "json", "", headers,
       );
@@ -7475,6 +7724,14 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         throw new Error("Delete JSON cannot include assignments because the delete form cannot represent them.");
       }
 
+      if (payload.retry_key !== undefined && typeof payload.retry_key !== "string") {
+        throw new Error("retry_key must be a string.");
+      }
+      if (payload.row_revision !== undefined) {
+        if (typeof payload.row_revision !== "string") throw new Error("row_revision must be a string.");
+        if (!["update", "delete"].includes(operation)) throw new Error("row_revision only applies to update or delete.");
+      }
+
       const draft = {
         operation,
         assignments: assignmentState.assignments,
@@ -7487,6 +7744,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         relationships: {},
         headers: Object.assign({}, this.writeState.headers || {}),
         extensions,
+        retryKey: payload.retry_key || "",
+        rowRevision: payload.row_revision || "",
+        rowRevisionMode: "body",
         rawDirty: false,
         response: null,
       };
@@ -7751,7 +8011,11 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         payload.retry_key = String(this.writeState.retryKey).trim();
       }
       if (this.writeState.rowRevision && String(this.writeState.rowRevision).trim() && ["update", "delete"].includes(operation)) {
-        payload.row_revision = String(this.writeState.rowRevision).trim();
+        if (this.writeState.rowRevisionMode === "if-match") {
+          if (count !== 1) errors.push("If-Match row revision applies only to single-row writes (expected_count = 1).");
+        } else {
+          payload.row_revision = String(this.writeState.rowRevision).trim();
+        }
       }
       return {payload, errors};
     }
@@ -7831,9 +8095,23 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
             }
             return {[keyField]: raw};
           });
+          const revision = String(this.actionState.rowRevision || "").trim();
+          if (revision) {
+            if (targets.length !== 1) {
+              errors.push("Row revision in this form applies to a single target.");
+            } else if (this.actionState.rowRevisionMode !== "if-match") {
+              targets[0].row_revision = revision;
+            }
+          }
           payload.targets = targets;
         }
         if (Object.keys(inputs).length) payload.inputs = inputs;
+        if (Array.isArray(this.actionState.returning) && this.actionState.returning.length) {
+          payload.returning = this.actionState.returning.slice();
+        }
+        if (this.actionState.retryKey && String(this.actionState.retryKey).trim()) {
+          payload.retry_key = String(this.actionState.retryKey).trim();
+        }
         const path = this.actionPath.replace("{action}", encodeURIComponent(action.id));
         return {path, payload, errors};
       }
@@ -7894,10 +8172,73 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
 
     actionStateFromPayload(payload) {
       if (!isPlainObject(payload)) throw new Error("The action request must be a JSON object.");
-      const unknown = onlyKeys(payload, ["target", "inputs", "groups"]);
-      if (unknown.length) throw new Error(`Unsupported action properties: ${unknown.join(", ")}.`);
       const action = this.selectedAction();
       if (!action) throw new Error("Choose an action before loading its JSON.");
+      if (action.remoteWriteV1) {
+        const unknown = onlyKeys(payload, ["targets", "inputs", "returning", "retry_key"]);
+        if (unknown.length) throw new Error(`Unsupported action properties: ${unknown.join(", ")}.`);
+        if (payload.retry_key !== undefined && typeof payload.retry_key !== "string") {
+          throw new Error("retry_key must be a string.");
+        }
+        const rootNames = new Set(this.rootFields().map((field) => field.name));
+        let returning = [];
+        if (payload.returning !== undefined) {
+          if (!Array.isArray(payload.returning) || payload.returning.some((f) => typeof f !== "string" || !rootNames.has(f))) {
+            throw new Error("returning must contain only public root field names.");
+          }
+          returning = payload.returning.slice();
+        }
+        let targetIds = "";
+        let rowRevision = "";
+        if (action.targetsSpec && Array.isArray(action.targetsSpec.key) && action.targetsSpec.key.length) {
+          const keyField = action.targetsSpec.key[0];
+          if (!Array.isArray(payload.targets) || !payload.targets.length) {
+            throw new Error("targets must be a non-empty array of keyed objects.");
+          }
+          const ids = payload.targets.map((entry, idx) => {
+            if (!isPlainObject(entry) || !Object.prototype.hasOwnProperty.call(entry, keyField)) {
+              throw new Error(`Target ${idx + 1} must include ${keyField}.`);
+            }
+            const extraKeys = onlyKeys(entry, [keyField, "row_revision"]);
+            if (extraKeys.length) throw new Error(`Target ${idx + 1} has unsupported properties: ${extraKeys.join(", ")}.`);
+            if (entry.row_revision !== undefined) {
+              if (payload.targets.length !== 1 || typeof entry.row_revision !== "string") {
+                throw new Error("This form supports row_revision on a single target only.");
+              }
+              rowRevision = entry.row_revision;
+            }
+            return String(entry[keyField]);
+          });
+          targetIds = ids.join(", ");
+        } else if (payload.targets !== undefined) {
+          throw new Error("This action does not take targets.");
+        }
+        const draft = {
+          id: action.id,
+          targetIds,
+          inputs: payload.inputs === undefined ? {} : this.actionInputState(action.inputs, payload.inputs, ""),
+          groups: [],
+          retryKey: payload.retry_key || "",
+          rowRevision,
+          rowRevisionMode: "body",
+          returning,
+          rawDirty: false,
+          response: null,
+          preview: null,
+        };
+        const previous = this.actionState;
+        this.actionState = draft;
+        let model;
+        try {
+          model = this.buildActionRequest();
+        } finally {
+          this.actionState = previous;
+        }
+        if (model.errors.length) throw new Error(model.errors.join(" "));
+        return draft;
+      }
+      const unknown = onlyKeys(payload, ["target", "inputs", "groups"]);
+      if (unknown.length) throw new Error(`Unsupported action properties: ${unknown.join(", ")}.`);
       if (!isPlainObject(payload.target) || onlyKeys(payload.target, ["ids"]).length || !Object.prototype.hasOwnProperty.call(payload.target, "ids")) {
         throw new Error("target must be an object containing only ids.");
       }
@@ -7908,8 +8249,13 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         targetIds: "",
         inputs: this.actionInputState(action.inputs, payload.inputs, ""),
         groups: [],
+        retryKey: "",
+        rowRevision: "",
+        rowRevisionMode: "body",
+        returning: [],
         rawDirty: false,
         response: null,
+        preview: null,
       };
       if (this.actionUsesGroups(action)) {
         if (!Array.isArray(payload.groups) || !payload.groups.length) throw new Error("This action requires a non-empty groups array.");
@@ -8055,14 +8401,52 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       return model;
     }
 
+    renderActionPreviewSummary() {
+      const box = this.root.querySelector("[data-sac-action-preview-summary]");
+      if (!box) return;
+      const preview = this.actionState.preview;
+      if (!preview || !preview.data) {
+        box.hidden = true;
+        box.replaceChildren();
+        return;
+      }
+      box.hidden = false;
+      box.replaceChildren();
+      const data = preview.data;
+      const rowCount = Array.isArray(data.rows) ? data.rows.length : 0;
+      box.append(element("strong", "", `Action preview · ${rowCount} row${rowCount === 1 ? "" : "s"} affected (no data written)`));
+      if (typeof data.token === "string" && data.token) {
+        const tokenRow = element("div", "sac-preview-token-row");
+        tokenRow.append(element("span", "", "Confirmation token:"), element("code", "", data.token));
+        const copy = element("button", "sac-text-button", "Copy token");
+        copy.type = "button";
+        copy.dataset.sacCopyPreviewToken = data.token;
+        tokenRow.append(copy);
+        box.append(tokenRow);
+      }
+      if (data.below && typeof data.below === "object" && Object.keys(data.below).length) {
+        const summary = Object.entries(data.below).map(([name, counts]) =>
+          `${name}: +${counts.created ?? 0} ~${counts.changed ?? 0} -${counts.deleted ?? 0}`
+        ).join(" · ");
+        box.append(element("div", "", `Related rows: ${summary}`));
+      }
+    }
+
     syncActionRequest(force) {
       const editor = this.root.querySelector("[data-sac-action-request]");
       const badge = this.root.querySelector("[data-sac-action-edited]");
+      const previewBtn = this.root.querySelector("[data-sac-preview-action]");
+      const action = this.selectedAction();
+      const canPreview = Boolean(this.previewActionPath && action && action.remoteWriteV1);
       if (this.actionState.rawDirty && !force) {
         const manual = this.manualMutationModel("action");
         this.root.querySelector("[data-sac-action-path]").textContent = manual.path;
         this.renderCorrectness(this.root.querySelector("[data-sac-action-correctness]"), manual.errors, "Valid JSON in manual mode; the server will enforce the published action contract.");
         this.root.querySelector("[data-sac-run-action]").disabled = Boolean(manual.errors.length);
+        if (previewBtn) {
+          previewBtn.hidden = !canPreview;
+          previewBtn.disabled = Boolean(manual.errors.length);
+        }
         if (badge) badge.hidden = false;
         this.updateMutationCurl("action", manual.path);
         return manual;
@@ -8075,8 +8459,60 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       this.root.querySelector("[data-sac-action-path]").textContent = model.path;
       this.renderCorrectness(this.root.querySelector("[data-sac-action-correctness]"), model.errors, "This request matches the published action inputs.");
       this.root.querySelector("[data-sac-run-action]").disabled = Boolean(model.errors.length);
+      if (previewBtn) {
+        previewBtn.hidden = !canPreview;
+        previewBtn.disabled = Boolean(model.errors.length);
+      }
       this.updateMutationCurl("action", model.path);
       return model;
+    }
+
+    async runActionPreview() {
+      const action = this.selectedAction();
+      if (!action || !this.previewActionPath) return;
+      const model = this.syncActionRequest();
+      if (model.errors.length) return;
+      const path = this.previewActionPath.replace("{action}", encodeURIComponent(action.id));
+      const button = this.root.querySelector("[data-sac-preview-action]");
+      const status = this.root.querySelector("[data-sac-action-status]");
+      const output = this.root.querySelector("[data-sac-action-response]");
+      if (button) { button.disabled = true; button.classList.add("is-running"); }
+      status.textContent = "Previewing…";
+      status.dataset.kind = "running";
+      const started = performance.now();
+      try {
+        const headers = {
+          "Content-Type": "application/json", Accept: "application/json",
+          "X-CSRF-Token": this.csrfToken,
+          ...this.mutationHeaders("action"),
+        };
+        const response = await this.transportFetch(path, {
+          method: "POST", credentials: this.credentials,
+          headers,
+          body: JSON.stringify(model.payload),
+        });
+        const text = await response.text();
+        let payload;
+        try {
+          payload = text ? JSON.parse(text) : null;
+        } catch (_error) {
+          payload = {ok: false, error: {code: "invalid_response", message: text || "Empty response", details: {}}};
+        }
+        output.textContent = JSON.stringify(payload, null, 2);
+        status.textContent = `Preview ${response.status} ${response.statusText} · ${Math.round(performance.now() - started)} ms`;
+        status.dataset.kind = response.ok ? "success" : "error";
+        this.actionState.preview = response.ok ? payload : null;
+        this.renderActionPreviewSummary();
+      } catch (error) {
+        output.textContent = JSON.stringify({ok: false, error: {code: "network_error", message: error.message, details: {}}}, null, 2);
+        status.textContent = "Preview error";
+        status.dataset.kind = "error";
+        this.actionState.preview = null;
+        this.renderActionPreviewSummary();
+      } finally {
+        if (button) button.classList.remove("is-running");
+        this.syncActionRequest();
+      }
     }
 
     async runMutation(kind) {
@@ -8097,7 +8533,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           "Content-Type": "application/json", Accept: "application/json",
           "X-CSRF-Token": this.csrfToken,
         };
-        if (isWrite) Object.entries(this.writeState.headers || {}).forEach(([name, value]) => {
+        Object.entries(this.mutationHeaders(kind)).forEach(([name, value]) => {
           if (String(value || "").trim()) headers[name] = String(value);
         });
         const response = await this.transportFetch(path, {
@@ -8249,6 +8685,32 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       if (event.target.closest("[data-sac-reset-write-json]")) return this.resetMutationJSON("write");
       if (event.target.closest("[data-sac-load-action-json]")) return this.loadMutationRequestIntoForm("action");
       if (event.target.closest("[data-sac-reset-action-json]")) return this.resetMutationJSON("action");
+      if (event.target.closest("[data-sac-generate-write-retry-key]")) {
+        this.writeState.retryKey = generateRetryKey();
+        return this.mutationFormChanged("write", true);
+      }
+      if (event.target.closest("[data-sac-generate-action-retry-key]")) {
+        this.actionState.retryKey = generateRetryKey();
+        return this.mutationFormChanged("action", true);
+      }
+      const lookupRun = event.target.closest("[data-sac-lookup-run]");
+      if (lookupRun) return this.runLookupHelper(lookupRun);
+      const lookupPick = event.target.closest("[data-sac-lookup-pick]");
+      if (lookupPick) {
+        const kind = lookupPick.dataset.sacLookupKind;
+        const fieldId = lookupPick.dataset.sacLookupField;
+        const key = lookupPick.dataset.sacLookupKey;
+        if (kind === "write") {
+          this.writeState.included[fieldId] = true;
+          this.writeState.assignments[fieldId] = key;
+          return this.mutationFormChanged("write", true);
+        }
+        this.actionState.inputs[fieldId] = key;
+        return this.mutationFormChanged("action", true);
+      }
+      const copyPreviewToken = event.target.closest("[data-sac-copy-preview-token]");
+      if (copyPreviewToken) return this.copy(copyPreviewToken.dataset.sacCopyPreviewToken || "", copyPreviewToken);
+      if (event.target.closest("[data-sac-preview-action]")) return this.runActionPreview();
       if (event.target.closest("[data-sac-run-write]")) return this.runMutation("write");
       if (event.target.closest("[data-sac-run-action]")) return this.runMutation("action");
       if (event.target.closest("[data-sac-copy-write]")) return this.copy(this.root.querySelector("[data-sac-write-request]").value, event.target);
@@ -8382,10 +8844,26 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         filter.op = target.value;
         return this.mutationFormChanged("write", true);
       }
+      if (target.matches("[data-sac-write-row-revision-mode]")) {
+        this.writeState.rowRevisionMode = target.value;
+        return this.mutationFormChanged("write", false);
+      }
       if (target.matches("[data-sac-action-id]")) {
-        this.actionState = {id: target.value, targetIds: "", inputs: {}, groups: [], rawDirty: false, response: null};
+        this.actionState = {
+          id: target.value, targetIds: "", inputs: {}, groups: [],
+          retryKey: "", rowRevision: "", rowRevisionMode: "body", returning: [],
+          rawDirty: false, response: null, preview: null,
+        };
         this.ensureActionGroups();
         return this.mutationFormChanged("action", true);
+      }
+      if (target.matches("[data-sac-action-row-revision-mode]")) {
+        this.actionState.rowRevisionMode = target.value;
+        return this.mutationFormChanged("action", false);
+      }
+      if (target.matches("[data-sac-action-returning]")) {
+        this.actionState.returning = Array.from(target.selectedOptions).map((option) => option.value);
+        return this.mutationFormChanged("action", false);
       }
       if (target.matches("[data-sac-action-input]")) {
         this.actionState.inputs[target.dataset.sacActionInput] = target.value;
@@ -8458,6 +8936,12 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       if (event.key === "Enter" && !event.isComposing && event.target.dataset?.sacAggregateControl === "pivot-value-input") {
         event.preventDefault(); this.addAggregatePivotValue();
       }
+      if (event.key === "Enter" && !event.isComposing && event.target.matches?.("[data-sac-lookup-query]")) {
+        event.preventDefault();
+        const box = event.target.closest("[data-sac-lookup-box]");
+        const run = box && box.querySelector("[data-sac-lookup-run]");
+        if (run) this.runLookupHelper(run);
+      }
     }
 
     onInput(event) {
@@ -8492,12 +8976,28 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         this.writeState.expectedCount = target.value;
         return this.mutationFormChanged("write", false);
       }
+      if (target.matches("[data-sac-write-retry-key]")) {
+        this.writeState.retryKey = target.value;
+        return this.mutationFormChanged("write", false);
+      }
+      if (target.matches("[data-sac-write-row-revision]")) {
+        this.writeState.rowRevision = target.value;
+        return this.mutationFormChanged("write", false);
+      }
       if (target.matches("[data-sac-write-filter-value]")) {
         this.writeState.filters[Number(target.closest("[data-write-filter-index]").dataset.writeFilterIndex)].value = target.value;
         return this.mutationFormChanged("write", false);
       }
       if (target.matches("[data-sac-action-target-ids]")) {
         this.actionState.targetIds = target.value;
+        return this.mutationFormChanged("action", false);
+      }
+      if (target.matches("[data-sac-action-retry-key]")) {
+        this.actionState.retryKey = target.value;
+        return this.mutationFormChanged("action", false);
+      }
+      if (target.matches("[data-sac-action-row-revision]")) {
+        this.actionState.rowRevision = target.value;
         return this.mutationFormChanged("action", false);
       }
       if (target.matches("[data-sac-action-group-ids]")) {

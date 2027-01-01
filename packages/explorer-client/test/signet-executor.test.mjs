@@ -202,4 +202,11 @@ test("selecto-postgres explorer works without /domain, with cross-origin bearer 
     page: {number: 1, size: 25},
   });
   assert.deepEqual(refreshed.rows, [{"source.id": 1, "source.status": "open"}]);
+
+  // Probing optional root-predicate and nested-detail contexts on selecto-postgres
+  // refuses from the manifest without ever requesting forbidden /domain.
+  gw.calls.length = 0;
+  await assert.rejects(() => adapter.getRootPredicateContext("orders"), /remote_query\.v2 unavailable/);
+  await assert.rejects(() => adapter.getNestedDetailContext("orders"), /getNestedDetailFeatures/);
+  assert.equal(gw.calls.filter((c) => c.path.endsWith("/domain")).length, 0);
 });

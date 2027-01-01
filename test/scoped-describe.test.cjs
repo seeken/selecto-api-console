@@ -295,6 +295,12 @@ test("Phase 1B writer description enables remote_write.v1, target-keyed actions,
     bearerToken: async () => "writer-warrant",
     fetch: customFetch,
   });
+  // seedState respects caller-scoped page.default / page.most from describeDomain (e.g., warrant maxRows: 50).
+  consoleInstance.fields = api.collectFieldsFromDescription(discovery.description);
+  consoleInstance.fieldMap = new Map(consoleInstance.fields.map((f) => [f.path, f]));
+  consoleInstance.seedState();
+  assert.equal(consoleInstance.state.limit, 50);
+
   // Verify descriptionWriteContract & descriptionActionsCatalog via seedMutationState / build calls.
   consoleInstance.descriptionWrites = {
     operations: {insert: {enabled: true}, update: {enabled: true}},
@@ -345,4 +351,61 @@ test("Phase 1B writer description enables remote_write.v1, target-keyed actions,
   assert.equal(lookup.data.rows[0].label, "Pinecone Coffee");
   const preview = await consoleInstance.previewSelectedAction();
   assert.equal(preview.data.token.length, 64);
+
+  // If-Match header mode omits row_revision from body and emits quoted If-Match header + cross-origin cURL.
+  consoleInstance.writeState.rowRevisionMode = "if-match";
+  const ifMatchWrite = consoleInstance.buildWriteRequest();
+  assert.deepEqual([...ifMatchWrite.errors], []);
+  assert.equal(ifMatchWrite.payload.row_revision, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(consoleInstance.mutationHeaders("write"))), {"If-Match": '"rev-9"'});
+  const writeCurl = consoleInstance.curlCommand("/api/orders/write", JSON.stringify(ifMatchWrite.payload), "json", "", consoleInstance.mutationHeaders("write"));
+  assert.match(writeCurl, /https:\/\/gateway\.example\/api\/orders\/write/);
+  assert.match(writeCurl, /If-Match: "rev-9"/);
+
+  // Bulk write with If-Match is rejected locally before sending.
+  consoleInstance.writeState.expectedCount = 2;
+  const bulkIfMatch = consoleInstance.buildWriteRequest();
+  assert.ok(bulkIfMatch.errors.some((e) => /If-Match/.test(e)));
+  consoleInstance.writeState.expectedCount = 1;
+
+  // writeStateFromPayload round-trips retry_key and row_revision cleanly.
+  const importedWrite = consoleInstance.writeStateFromPayload({
+    operation: "update",
+    assignments: {status: "open"},
+    filters: [{field: "id", op: "eq", value: 4}],
+    expected_count: 1,
+    retry_key: "rk-roundtrip",
+    row_revision: "rev-42",
+  });
+  assert.equal(importedWrite.retryKey, "rk-roundtrip");
+  assert.equal(importedWrite.rowRevision, "rev-42");
+
+  // remote_write.v1 action builds & round-trips targets, row_revision, returning, and retry_key.
+  consoleInstance.actionState.retryKey = "rk-act-1";
+  consoleInstance.actionState.returning = ["id", "status"];
+  consoleInstance.actionState.rowRevision = "rev-act-7";
+  consoleInstance.actionState.rowRevisionMode = "body";
+  const richAction = consoleInstance.buildActionRequest();
+  assert.deepEqual([...richAction.errors], []);
+  assert.deepEqual(JSON.parse(JSON.stringify(richAction.payload)), {
+    targets: [{id: 4, row_revision: "rev-act-7"}],
+    returning: ["id", "status"],
+    retry_key: "rk-act-1",
+  });
+  const importedAction = consoleInstance.actionStateFromPayload(JSON.parse(JSON.stringify(richAction.payload)));
+  assert.equal(importedAction.targetIds, "4");
+  assert.equal(importedAction.rowRevision, "rev-act-7");
+  assert.equal(importedAction.retryKey, "rk-act-1");
+  assert.deepEqual([...importedAction.returning], ["id", "status"]);
+
+  // If-Match header mode on action omits row_revision on target and emits If-Match header.
+  consoleInstance.actionState.rowRevisionMode = "if-match";
+  const ifMatchAction = consoleInstance.buildActionRequest();
+  assert.deepEqual([...ifMatchAction.errors], []);
+  assert.deepEqual(JSON.parse(JSON.stringify(ifMatchAction.payload)), {
+    targets: [{id: 4}],
+    returning: ["id", "status"],
+    retry_key: "rk-act-1",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(consoleInstance.mutationHeaders("action"))), {"If-Match": '"rev-act-7"'});
 });
