@@ -117,3 +117,38 @@ for (const [code, status] of [
     await assert.rejects(client.queryNestedDetail(manifest, query, {features, context}), c.CanonicalWireError);
   });
 }
+
+test("malformed optional-pin capabilities use the nested wire error path", () => {
+  const {features} = fixture();
+  for (const supports of [null, undefined, false, [], "invalid"]) {
+    assert.throws(() => c.assertNestedDetailFeatures({...features, supports}),
+      error => error instanceof c.CanonicalWireError && error.path === "nested.features.supports");
+  }
+  delete features.supports;
+  assert.throws(() => c.assertNestedDetailFeatures(features),
+    error => error instanceof c.CanonicalWireError && error.path === "nested.features");
+});
+
+test("optional response fingerprints do not relax the nested context binding", () => {
+  const x = fixture();
+  x.features.supports.optional_domain_pin = true;
+  const selected = structuredClone(x.context);
+  const response = structuredClone(x.result);
+  assert.deepEqual(response.meta.selecto_nested_detail, selected);
+  response.data.domain.fingerprint = "current-response";
+  const options = {...x, context: selected, pinDomain: false};
+  assert.doesNotThrow(() => c.assertNestedDetailResult(response, options));
+  assert.throws(() => c.assertNestedDetailResult(response, {...options, pinDomain: true}), /fingerprint drift/);
+  response.meta.selecto_nested_detail.fingerprint = "current-response";
+  assert.throws(() => c.assertNestedDetailResult(response, options), /context drift/);
+});
+
+test("nested resolved dates require a zero-padded calendar date", () => {
+  const x = fixture();
+  x.result.meta.as_of = "yesterday";
+  for (const date of ["2026-1-01", "2026-01-1", "20260101", " 2026-01-01", "2026-01-01 "]) {
+    x.result.meta.as_of_date = date;
+    assert.throws(() => c.assertNestedDetailResult(x.result, x),
+      error => error instanceof c.CanonicalWireError && error.path === "nested.meta.as_of_date");
+  }
+});

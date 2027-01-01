@@ -732,6 +732,7 @@ function assertNestedDetailFeatures(value, discovered) {
   for (const key of Object.keys(value.domain)) nestedText(value.domain[key],`nested.features.domain.${key}`);
   exactKeys(value.result,["format","format_version"],"nested.features.result");format(value.result,"selecto.remote-query-result","nested.features.result");
   for (const [key,expected] of [["limits",nestedLimits],["supports",nestedSupports]]) {
+    record(value[key], `nested.features.${key}`);
     const optional = key === "supports" && Object.hasOwn(value.supports, "optional_domain_pin") ? ["optional_domain_pin"] : [];
     exactKeys(value[key], [...Object.keys(expected), ...optional], `nested.features.${key}`);
     if (optional.length) bool(value.supports.optional_domain_pin, "nested.features.supports.optional_domain_pin");
@@ -2222,9 +2223,16 @@ function planExplorerV1(request, features, options) {
       if (measureFieldWire.has(fieldId) && byId.get(fieldId)?.sortable) return measureFieldWire.get(fieldId);
       return null;
     };
+    // An alias and its underlying field can resolve to one sort column.
+    // Keep its first direction and count only distinct columns against the host limit.
+    const orderedWires = new Set();
     query.order_by = rollup ? [] : orderBy
       .map((order) => ({wire: resolveOrderWire(order?.field), direction: order?.direction === "desc" ? "desc" : "asc"}))
-      .filter((order) => order.wire !== null)
+      .filter(({wire}) => {
+        if (wire === null || orderedWires.has(wire)) return false;
+        orderedWires.add(wire);
+        return true;
+      })
       .slice(0, limits.max_orders)
       .map((order) => ({field: order.wire, direction: order.direction}));
     if (view === "graph" && state.graph != null) {

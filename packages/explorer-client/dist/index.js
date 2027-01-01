@@ -1110,9 +1110,16 @@ function planExplorerV1(request, features, options) {
       if (measureFieldWire.has(fieldId) && byId.get(fieldId)?.sortable) return measureFieldWire.get(fieldId);
       return null;
     };
+    // An alias and its underlying field can resolve to one sort column.
+    // Keep its first direction and count only distinct columns against the host limit.
+    const orderedWires = new Set();
     query.order_by = rollup ? [] : orderBy
       .map((order) => ({wire: resolveOrderWire(order?.field), direction: order?.direction === "desc" ? "desc" : "asc"}))
-      .filter((order) => order.wire !== null)
+      .filter(({wire}) => {
+        if (wire === null || orderedWires.has(wire)) return false;
+        orderedWires.add(wire);
+        return true;
+      })
       .slice(0, limits.max_orders)
       .map((order) => ({field: order.wire, direction: order.direction}));
     if (view === "graph" && state.graph != null) {

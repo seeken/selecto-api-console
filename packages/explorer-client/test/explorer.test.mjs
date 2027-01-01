@@ -687,3 +687,25 @@ test("graph options cannot bypass validation or overwrite generated series IDs",
   assert.throws(() => plan([null]), /object/);
   assert.throws(() => plan([{}, {}, {}]), /exceed/);
 });
+
+test("grouped and graph sorts deduplicate resolved columns before max_orders, keeping the first direction", () => {
+  const doc = structuredClone(features());
+  doc.limits.max_orders = 2;
+  for (const view of ["aggregate", "graph"]) {
+    for (const [first, second] of [["Total", "source.amount"], ["source.amount", "Total"]]) {
+      const plan = planExplorerV1Query(spa(view, {
+        groupBy: ["source.name"], rollup: false,
+        aggregates: [{field: "source.amount", function: "sum", alias: "Total"}],
+        orderBy: [
+          {field: first, direction: "desc"},
+          {field: second, direction: "asc"},
+          {field: "source.name", direction: "asc"}
+        ]
+      }), doc);
+      assert.deepEqual(plan.query.order_by, [
+        {field: "Total", direction: "desc"},
+        {field: "name", direction: "asc"}
+      ]);
+    }
+  }
+});

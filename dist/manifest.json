@@ -3,8 +3,8 @@
   "version": "0.5.0",
   "assets": {
     "selecto-api-console.js": {
-      "bytes": 605384,
-      "sha256": "8f2d11c8d884fa76aa175a42121af49958b3b0fa6f919a6ea078072cc78ca3da"
+      "bytes": 605742,
+      "sha256": "464e2989432d547c2f9a5ff82767e65ae3445cab2e0c3d8bc40e83975b39e83c"
     },
     "selecto-api-console.css": {
       "bytes": 28732,

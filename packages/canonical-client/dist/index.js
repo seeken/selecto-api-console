@@ -730,6 +730,7 @@ export function assertNestedDetailFeatures(value, discovered) {
   for (const key of Object.keys(value.domain)) nestedText(value.domain[key],`nested.features.domain.${key}`);
   exactKeys(value.result,["format","format_version"],"nested.features.result");format(value.result,"selecto.remote-query-result","nested.features.result");
   for (const [key,expected] of [["limits",nestedLimits],["supports",nestedSupports]]) {
+    record(value[key], `nested.features.${key}`);
     const optional = key === "supports" && Object.hasOwn(value.supports, "optional_domain_pin") ? ["optional_domain_pin"] : [];
     exactKeys(value[key], [...Object.keys(expected), ...optional], `nested.features.${key}`);
     if (optional.length) bool(value.supports.optional_domain_pin, "nested.features.supports.optional_domain_pin");
