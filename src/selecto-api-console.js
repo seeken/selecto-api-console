@@ -306,6 +306,23 @@
     return query.length ? `${path}?${query.join("&")}` : path;
   }
 
+  // Domain v3 puts the target, key mapping and label on the association itself.
+  function associationTarget(association) {
+    return association?.to ?? association?.queryable;
+  }
+
+  function explorerComponents(domain) {
+    const legacy = domain?.components || {};
+    const explorer = domain?.annotations?.explorer?.components;
+    if (!explorer) return legacy;
+    return {
+      ...legacy, ...explorer,
+      filter_picker_hidden_paths: [...new Set([
+        ...(legacy.filter_picker_hidden_paths || []), ...(explorer.filter_picker_hidden_paths || []),
+      ])],
+    };
+  }
+
   function fieldTraversesMany(domain, path) {
     const segments = String(path || "").split(".").filter(Boolean);
     if (segments.length < 2) return false;
@@ -315,7 +332,7 @@
       const association = relation && relation.associations && relation.associations[segment];
       if (!association) return false;
       if (associationIsMany(association, schemas)) return true;
-      relation = schemas[association.queryable] || {};
+      relation = schemas[associationTarget(association)] || {};
     }
     return false;
   }
@@ -445,14 +462,15 @@
     return `${field.path} - ${field.type}`;
   }
 
-  function relationFields(relation, schemas, joins, prefix, depth, schemaStack, output) {
+  function relationFields(relation, schemas, joins, prefix, depth, schemaStack, output, filterOnly) {
     if (!relation || depth > MAX_RELATION_DEPTH) return;
     const columns = relation.columns || {};
     const withheld = new Set([...(relation.hidden_fields || []), ...(relation.redact_fields || [])]);
     const declared = Array.isArray(relation.fields) ? relation.fields : Object.keys(columns);
     declared.slice().sort().forEach((name) => {
       const column = columns[name] || {};
-      if (column.internal || column.hidden || column.redacted || withheld.has(name)) return;
+      if (column.internal || column.hidden || column.redacted || column.write_only
+          || (column.selectable === false) !== filterOnly || withheld.has(name)) return;
       const path = prefix ? `${prefix}.${name}` : name;
       const fieldLabel = column.label || humanize(name);
       output.push({
@@ -469,37 +487,39 @@
     const associations = relation.associations || {};
     Object.keys(associations).sort().forEach((name) => {
       const association = associations[name] || {};
-      const queryable = association.queryable;
+      if (association.hidden) return;
+      const queryable = associationTarget(association);
       const schema = queryable && schemas[queryable];
       if (!schema || schemaStack.includes(queryable)) return;
+      const path = prefix ? `${prefix}.${name}` : name;
       relationFields(
         schema,
         schemas,
-        joins,
-        prefix ? `${prefix}.${name}` : name,
+        association.label ? {...joins, [path]: {name: association.label}} : joins,
+        path,
         depth + 1,
         schemaStack.concat(queryable),
-        output
+        output, filterOnly
       );
     });
   }
 
-  function collectFields(domain) {
+  function collectFields(domain, filterOnly = false) {
     const output = [];
     relationFields(
       domain && domain.source,
       (domain && domain.schemas) || {},
       (domain && domain.joins) || {},
-      "", 0, [], output
+      "", 0, [], output, filterOnly
     );
     const source = domain && domain.source || {};
     // Identifiers users know (client or account numbers) stay visible only
     // when the domain lists them in components.picker_visible_id_paths.
-    const visible = new Set((domain && domain.components && domain.components.picker_visible_id_paths) || []);
+    const visible = new Set(explorerComponents(domain).picker_visible_id_paths || []);
     const referenceKeys = new Set();
     Object.values(source.associations || {}).forEach((association) => {
-      if (!association || !association.owner_key || association.owner_key === (source.primary_key || "id")) return;
-      referenceKeys.add(association.owner_key);
+      const keys = association?.on ? Object.keys(association.on) : [association?.owner_key];
+      for (const key of keys) if (key && key !== (source.primary_key || "id")) referenceKeys.add(key);
     });
     const starKeys = new Set();
     Object.entries(domain && domain.joins || {}).forEach(([path, join]) => {
@@ -518,17 +538,18 @@
           && !(root && name === (source.primary_key || "id")))
       );
     });
-    const withheld = new Set([...(domain && domain.redact_fields || []), ...(source.redact_fields || []), ...(source.hidden_fields || [])]);
-    return output.filter(field => !withheld.has(field.path)).sort(compareSemanticFields);
+    const withheld = new Set([...(domain?.hidden_paths || []), ...(domain && domain.redact_fields || []), ...(source.redact_fields || []), ...(source.hidden_fields || [])]);
+    return output.filter(field => !field.path.split(".").some((_, index, parts) =>
+      withheld.has(parts.slice(0, index + 1).join(".")))).sort(compareSemanticFields);
   }
 
   function collectFilterFields(domain, fields) {
-    const components = domain && domain.components || {};
+    const components = explorerComponents(domain);
     const hidden = Array.isArray(components.filter_picker_hidden_paths)
       ? components.filter_picker_hidden_paths : [];
     const choices = components.filter_choices || {};
     // Fields published filterable: false are refused by the API, so they are not offered.
-    const available = fields.filter((field) => field.filterable !== false).map((field) => {
+    const available = fields.concat(collectFields(domain, true)).filter((field) => field.filterable !== false).map((field) => {
       const spec = choices[field.path] || {};
       return {
         ...field,
@@ -582,9 +603,12 @@
   function associationIsMany(association, schemas) {
     if (!association || typeof association !== "object") return false;
     if (association.cardinality) return association.cardinality === "many";
-    const schema = association.queryable && schemas && schemas[association.queryable];
-    if (!schema || typeof association.related_key !== "string") return false;
-    return association.related_key !== String(schema.primary_key || "id");
+    const schema = associationTarget(association) && schemas && schemas[associationTarget(association)];
+    // v3 requires cardinality. Accept a single mapped key on older bridge documents too.
+    const mapped = Object.values(association.on || {});
+    const relatedKey = association.related_key ?? (mapped.length === 1 ? mapped[0] : undefined);
+    if (!schema || typeof relatedKey !== "string") return false;
+    return relatedKey !== String(schema.primary_key || "id");
   }
 
   function operatorsForType(type, advertised = []) {
@@ -5629,7 +5653,7 @@
         let relation = this.domain?.source, association;
         for (const part of target.path.split(".")) {
           association = relation?.associations?.[part];
-          relation = this.domain?.schemas?.[association?.queryable];
+          relation = this.domain?.schemas?.[associationTarget(association)];
         }
         sources = [target, this.domain?.retarget?.targets?.[target.path], association, relation];
       } else {

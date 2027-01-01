@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {APIConsole, collectFields, collectFilterFields} = require('../dist/selecto-api-console.js');
+const {APIConsole, collectFields, collectFilterFields, fieldTraversesMany} = require('../dist/selecto-api-console.js');
 
 test('runtime canonical documents withhold hidden and redacted root and child fields from all chooser roles and imports', () => {
   const domain = {redact_fields: ['lines.private'], source: {
@@ -72,4 +72,41 @@ test('remote temporal operators follow the query operation inline schemas and ca
   assert.ok(console.queryFilterOperators({type: 'date'}, 'flat').includes('on'));
   console.remoteMode = false;
   assert.ok(!console.queryFilterOperators({type: 'date'}, 'flat').includes('on'));
+});
+
+test('v3 picker imports governed association fields and respects hidden paths and nested cardinality', () => {
+  const domain = {
+    schema_version: 3, hidden_paths: ['team.region'],
+    source: {primary_key: 'id', columns: {id: {}, team_code: {}, credential: {write_only: true}, filter_only: {selectable: false}, private: {selectable: false, filterable: false}},
+      associations: {
+        team: {to: 'teams', on: {team_code: 'id'}, cardinality: 'one', label: 'Assigned team'},
+        secret: {to: 'teams', on: {team_code: 'id'}, cardinality: 'one', hidden: true},
+      }},
+    schemas: {
+      teams: {columns: {name: {}, region: {}, tenant_id: {hidden: true}},
+        associations: {members: {to: 'members', on: {id: 'team_id'}, cardinality: 'many'}}},
+      members: {columns: {name: {}}},
+    },
+    annotations: {explorer: {components: {filter_choices: {'team.name': {choices: [{value: 'x', label: 'X'}]}}}}},
+  };
+  const fields = collectFields(domain);
+  const fieldMap = new Map(fields.map(f => [f.path, f]));
+  assert.deepEqual(new Set(fieldMap.keys()), new Set(['id', 'team_code', 'team.name', 'team.members.name']));
+  assert.equal(fieldMap.get('team.name').groupLabel, 'Assigned team');
+  assert.ok(fieldMap.get('team_code').pickerHidden);
+  assert.equal(fieldTraversesMany(domain, 'team.name'), false);
+  assert.deepEqual(collectFields({...domain, hidden_paths: ['team']}).map(f => f.path).sort(), ['id', 'team_code']);
+  const legacy = {...domain, components: {filter_picker_hidden_paths: ['team.name']}};
+  assert.ok(collectFilterFields(legacy, fields).find(f => f.path === 'team.name').pickerHidden);
+  assert.equal(fieldTraversesMany({source: {associations: {members: {to: 'members', on: {id: 'team_id'}}}},
+    schemas: domain.schemas}, 'members.name'), true);
+  assert.equal(fieldTraversesMany(domain, 'team.members.name'), true);
+  const filterFields = collectFilterFields(domain, fields);
+  assert.ok(filterFields.some(f => f.path === 'filter_only'));
+  assert.ok(!filterFields.some(f => f.path === 'private' || f.path === 'credential'));
+  assert.deepEqual(filterFields.find(f => f.path === 'team.name').filterChoices, [{value: 'x', label: 'X'}]);
+  const console = new APIConsole({dataset: {apiBase: '/api/items'}});
+  Object.assign(console, {domain, fields, fieldMap, filterFields, filterFieldMap: new Map(filterFields.map(f => [f.path, f]))});
+  console.loadPayloadIntoChooser({select: ['id', 'team.name']});
+  assert.throws(() => console.loadPayloadIntoChooser({select: ['team.region']}), /field|select/i);
 });
