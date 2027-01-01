@@ -101,6 +101,30 @@ function format(value, expected, path) {
   if (value.format !== expected || value.format_version !== 1) throw new CanonicalWireError(path, `expected ${expected} version 1`);
 }
 
+export function authenticatedFetch(options = {}, origin = options.origin) {
+  const transport = options.fetch ?? globalThis.fetch;
+  let trustedOrigin;
+  if (origin !== undefined) {
+    const parsed = new URL(String(origin));
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.origin !== String(origin)) {
+      throw new CanonicalWireError("origin", "expected a canonical http(s) origin");
+    }
+    trustedOrigin = parsed.origin;
+  }
+  const credentials = options.credentials ?? "same-origin";
+  return async (input, init = {}) => {
+    const headers = new Headers(init?.headers);
+    const token = typeof options.bearerToken === "function" ? await options.bearerToken() : options.bearerToken;
+    if (token) headers.set("authorization", `Bearer ${token}`);
+    const path = typeof input === "string" ? safePath(input) : String(input);
+    const destination = trustedOrigin ? new URL(path, trustedOrigin).href : path;
+    if (trustedOrigin && new URL(destination).origin !== trustedOrigin) {
+      throw new CanonicalWireError("path", "Selecto route escaped the configured host origin");
+    }
+    return transport(destination, {...init, headers, credentials, redirect: "error"});
+  };
+}
+
 export function assertCatalog(value) {
   format(value, "selecto.domain-catalog", "catalog");
   const ids = new Set();
@@ -110,7 +134,7 @@ export function assertCatalog(value) {
     nonEmptyString(entry.label, "catalog.domain.label");
     nonEmptyString(entry.publication, "catalog.domain.publication");
     safePath(entry.manifest);
-    safePath(entry.explorer_metadata);
+    if (entry.explorer_metadata !== undefined) safePath(entry.explorer_metadata);
     if (ids.has(entry.id)) throw new CanonicalWireError("catalog.domains", "duplicate domain id");
     ids.add(entry.id);
   });
@@ -127,7 +151,7 @@ export function assertManifest(value) {
     nonEmptyString(route.operation_id, "manifest.route.operation_id");
     nonEmptyString(route.method, "manifest.route.method");
     // Parameterized write/action routes are outside the read client.
-    if (["queryDomain", "getDomain", "getOpenApi", "getExplorerMetadata", "getDomainCatalog", "getRootPredicateFeatures", "getNestedDetailFeatures", "getExplorerFeatures", "queryExplorer"].includes(route.operation_id)) safePath(route.path);
+    if (["queryDomain", "getDomain", "describeDomain", "getOpenApi", "getExplorerMetadata", "getDomainCatalog", "getRootPredicateFeatures", "getNestedDetailFeatures", "getExplorerFeatures", "queryExplorer", "lookupDomain", "writeDomain"].includes(route.operation_id)) safePath(route.path);
     if (operations.has(route.operation_id)) throw new CanonicalWireError("manifest.routes", "duplicate operation id");
     operations.add(route.operation_id);
   });
@@ -143,6 +167,32 @@ export function routePath(manifest, operation, method) {
   return safePath(route.path);
 }
 
+export function actionRoutePath(manifest, operation, actionName) {
+  nonEmptyString(actionName, "action");
+  if (actionName.includes("/") || actionName.includes("\\") || actionName.includes("\0")) {
+    throw new CanonicalWireError("action", "invalid action name");
+  }
+  const route = manifest.routes.find((entry) => entry.operation_id === operation && entry.method.toUpperCase() === "POST");
+  if (!route || typeof route.path !== "string" || !route.path.includes("{action}")) {
+    throw new CanonicalWireError("manifest.routes", `missing POST ${operation}`);
+  }
+  return safePath(route.path.replace("{action}", encodeURIComponent(actionName)));
+}
+
+export function assertLookupResult(value) {
+  const outer = record(value, "lookup response");
+  if (outer.ok !== true) throw new CanonicalWireError("lookup response.ok", "expected true");
+  const data = record(outer.data, "lookup response.data");
+  format(data, "selecto.lookup-result", "lookup response.data");
+  array(data.rows, "lookup response.data.rows").forEach((row, i) => {
+    record(row, `lookup response.data.rows.${i}`);
+    if (!Object.hasOwn(row, "key")) throw new CanonicalWireError(`lookup response.data.rows.${i}.key`, "missing key");
+    nonEmptyString(row.label, `lookup response.data.rows.${i}.label`);
+  });
+  bool(data.has_more, "lookup response.data.has_more");
+  return outer;
+}
+
 export function assertDomain(value, fingerprint) {
   record(value, "domain");
   if (value.domain_fingerprint !== fingerprint) throw new CanonicalWireError("domain.domain_fingerprint", "differs from manifest fingerprint");
@@ -150,6 +200,30 @@ export function assertDomain(value, fingerprint) {
   record(value.source.columns, "domain.source.columns");
   array(value.source.fields, "domain.source.fields").forEach((field) => nonEmptyString(field, "domain.source.field"));
   return value;
+}
+
+export function assertDescription(value, fingerprint) {
+  const outer = record(value, "description");
+  const data = outer.ok === true && outer.data && typeof outer.data === "object" && !Array.isArray(outer.data)
+    ? outer.data : outer;
+  record(data, "description.data");
+  nonEmptyString(data.name, "description.name");
+  nonEmptyString(data.fingerprint, "description.fingerprint");
+  if (fingerprint !== undefined && data.fingerprint !== fingerprint) {
+    throw new CanonicalWireError("description.fingerprint", "differs from manifest fingerprint");
+  }
+  array(data.fields, "description.fields").forEach((field, i) => {
+    record(field, `description.fields.${i}`);
+    nonEmptyString(field.path, `description.fields.${i}.path`);
+    nonEmptyString(field.type, `description.fields.${i}.type`);
+  });
+  if (data.associations !== undefined) {
+    array(data.associations, "description.associations").forEach((assoc, i) => {
+      record(assoc, `description.associations.${i}`);
+      nonEmptyString(assoc.path, `description.associations.${i}.path`);
+    });
+  }
+  return data;
 }
 
 export function assertError(value) {
@@ -344,13 +418,16 @@ export function buildRemoteRequest(fingerprint, query, requestId) {
 
 export function createCanonicalClient(options = {}) {
   const baseUrl = safePath((options.baseUrl ?? "/api/v1/selecto").replace(/\/+$/, ""));
-  const transport = options.fetch ?? globalThis.fetch;
+  const credentials = options.credentials ?? "same-origin";
+  const transport = (options.origin !== undefined || options.bearerToken !== undefined || options.credentials !== undefined)
+    ? authenticatedFetch(options, options.origin)
+    : (options.fetch ?? globalThis.fetch);
   async function request(path, init = {}, selected = undefined) {
     const headers = new Headers(typeof options.headers === "function" ? options.headers() : options.headers);
     headers.set("accept", "application/json");
     if (init.body !== undefined) headers.set("content-type", "application/json");
     new Headers(init.headers).forEach((value, key) => headers.set(key, value));
-    const response = await transport(safePath(path), {...init, headers, credentials: "same-origin", redirect: "error"});
+    const response = await transport(safePath(path), {...init, headers, credentials, redirect: "error"});
     const maxBytes = selected?.exact ? Number.POSITIVE_INFINITY : selected ? (response.ok ? 262144 : 8192) : Number.POSITIVE_INFINITY;
     const payload = await response.arrayBuffer().then((bytes) => parseStrictJSON(new TextDecoder("utf-8", {fatal:true,ignoreBOM:!!selected}).decode(bytes), {maxBytes, tokens: !!selected})).catch((error) => {
       if (error?.name === "AbortError") throw error;
@@ -368,6 +445,37 @@ export function createCanonicalClient(options = {}) {
     async catalog(signal) { return assertCatalog((await request(options.catalogPath ?? `${baseUrl}/catalog`, {signal})).payload); },
     async manifest(path = `${baseUrl}/`, signal) { return assertManifest((await request(path, {signal})).payload); },
     async domain(manifest, signal) { return assertDomain((await request(routePath(manifest, "getDomain", "GET"), {signal})).payload, manifest.domain.fingerprint); },
+    async describe(manifest, signal) { return assertDescription((await request(routePath(manifest, "describeDomain", "GET"), {signal})).payload, manifest.domain.fingerprint); },
+    async lookup(manifest, lookupRequest, requestOptions = {}) {
+      assertManifest(manifest);
+      const body = {
+        format: "selecto.lookup",
+        format_version: 1,
+        ...(requestOptions.pinDomain === true ? {domain: {fingerprint: requestOptions.fingerprint ?? manifest.domain.fingerprint}} : {}),
+        ...(requestOptions.requestId ? {request_id: requestOptions.requestId} : {}),
+        ...lookupRequest,
+      };
+      const result = await request(routePath(manifest, "lookupDomain", "POST"), {method: "POST", body: JSON.stringify(body), signal: requestOptions.signal});
+      return assertLookupResult(result.payload);
+    },
+    async write(manifest, writeRequest, requestOptions = {}) {
+      assertManifest(manifest);
+      const headers = requestOptions.ifMatch ? {"If-Match": String(requestOptions.ifMatch)} : undefined;
+      const result = await request(routePath(manifest, "writeDomain", "POST"), {method: "POST", body: JSON.stringify(writeRequest), headers, signal: requestOptions.signal});
+      return result.payload;
+    },
+    async previewAction(manifest, actionName, actionRequest, requestOptions = {}) {
+      assertManifest(manifest);
+      const headers = requestOptions.ifMatch ? {"If-Match": String(requestOptions.ifMatch)} : undefined;
+      const result = await request(actionRoutePath(manifest, "previewAction", actionName), {method: "POST", body: JSON.stringify(actionRequest), headers, signal: requestOptions.signal});
+      return result.payload;
+    },
+    async executeAction(manifest, actionName, actionRequest, requestOptions = {}) {
+      assertManifest(manifest);
+      const headers = requestOptions.ifMatch ? {"If-Match": String(requestOptions.ifMatch)} : undefined;
+      const result = await request(actionRoutePath(manifest, "executeAction", actionName), {method: "POST", body: JSON.stringify(actionRequest), headers, signal: requestOptions.signal});
+      return result.payload;
+    },
     async metadata(path, signal) { return (await request(path, {signal})).payload; },
     async query(manifest, query, requestOptions = {}) {
       assertManifest(manifest);
@@ -443,7 +551,7 @@ export function createCanonicalClient(options = {}) {
       const headers = new Headers(typeof options.headers === "function" ? options.headers() : options.headers);
       headers.set("accept", explorerExportMediaTypes[format]);
       headers.set("content-type", "application/json");
-      const response = await transport(safePath(routePath(manifest, "queryExplorer", "POST")), {method: "POST", body: JSON.stringify(envelope), headers, credentials: "same-origin", redirect: "error", signal: requestOptions.signal});
+      const response = await transport(safePath(routePath(manifest, "queryExplorer", "POST")), {method: "POST", body: JSON.stringify(envelope), headers, credentials, redirect: "error", signal: requestOptions.signal});
       const bytes = await response.arrayBuffer();
       if (!response.ok) {
         let decoded;

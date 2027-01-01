@@ -103,6 +103,30 @@ function format(value, expected, path) {
   if (value.format !== expected || value.format_version !== 1) throw new CanonicalWireError(path, `expected ${expected} version 1`);
 }
 
+function authenticatedFetch(options = {}, origin = options.origin) {
+  const transport = options.fetch ?? globalThis.fetch;
+  let trustedOrigin;
+  if (origin !== undefined) {
+    const parsed = new URL(String(origin));
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.origin !== String(origin)) {
+      throw new CanonicalWireError("origin", "expected a canonical http(s) origin");
+    }
+    trustedOrigin = parsed.origin;
+  }
+  const credentials = options.credentials ?? "same-origin";
+  return async (input, init = {}) => {
+    const headers = new Headers(init?.headers);
+    const token = typeof options.bearerToken === "function" ? await options.bearerToken() : options.bearerToken;
+    if (token) headers.set("authorization", `Bearer ${token}`);
+    const path = typeof input === "string" ? safePath(input) : String(input);
+    const destination = trustedOrigin ? new URL(path, trustedOrigin).href : path;
+    if (trustedOrigin && new URL(destination).origin !== trustedOrigin) {
+      throw new CanonicalWireError("path", "Selecto route escaped the configured host origin");
+    }
+    return transport(destination, {...init, headers, credentials, redirect: "error"});
+  };
+}
+
 function assertCatalog(value) {
   format(value, "selecto.domain-catalog", "catalog");
   const ids = new Set();
@@ -112,7 +136,7 @@ function assertCatalog(value) {
     nonEmptyString(entry.label, "catalog.domain.label");
     nonEmptyString(entry.publication, "catalog.domain.publication");
     safePath(entry.manifest);
-    safePath(entry.explorer_metadata);
+    if (entry.explorer_metadata !== undefined) safePath(entry.explorer_metadata);
     if (ids.has(entry.id)) throw new CanonicalWireError("catalog.domains", "duplicate domain id");
     ids.add(entry.id);
   });
@@ -129,7 +153,7 @@ function assertManifest(value) {
     nonEmptyString(route.operation_id, "manifest.route.operation_id");
     nonEmptyString(route.method, "manifest.route.method");
     // Parameterized write/action routes are outside the read client.
-    if (["queryDomain", "getDomain", "getOpenApi", "getExplorerMetadata", "getDomainCatalog", "getRootPredicateFeatures", "getNestedDetailFeatures", "getExplorerFeatures", "queryExplorer"].includes(route.operation_id)) safePath(route.path);
+    if (["queryDomain", "getDomain", "describeDomain", "getOpenApi", "getExplorerMetadata", "getDomainCatalog", "getRootPredicateFeatures", "getNestedDetailFeatures", "getExplorerFeatures", "queryExplorer", "lookupDomain", "writeDomain"].includes(route.operation_id)) safePath(route.path);
     if (operations.has(route.operation_id)) throw new CanonicalWireError("manifest.routes", "duplicate operation id");
     operations.add(route.operation_id);
   });
@@ -145,6 +169,32 @@ function routePath(manifest, operation, method) {
   return safePath(route.path);
 }
 
+function actionRoutePath(manifest, operation, actionName) {
+  nonEmptyString(actionName, "action");
+  if (actionName.includes("/") || actionName.includes("\\") || actionName.includes("\0")) {
+    throw new CanonicalWireError("action", "invalid action name");
+  }
+  const route = manifest.routes.find((entry) => entry.operation_id === operation && entry.method.toUpperCase() === "POST");
+  if (!route || typeof route.path !== "string" || !route.path.includes("{action}")) {
+    throw new CanonicalWireError("manifest.routes", `missing POST ${operation}`);
+  }
+  return safePath(route.path.replace("{action}", encodeURIComponent(actionName)));
+}
+
+function assertLookupResult(value) {
+  const outer = record(value, "lookup response");
+  if (outer.ok !== true) throw new CanonicalWireError("lookup response.ok", "expected true");
+  const data = record(outer.data, "lookup response.data");
+  format(data, "selecto.lookup-result", "lookup response.data");
+  array(data.rows, "lookup response.data.rows").forEach((row, i) => {
+    record(row, `lookup response.data.rows.${i}`);
+    if (!Object.hasOwn(row, "key")) throw new CanonicalWireError(`lookup response.data.rows.${i}.key`, "missing key");
+    nonEmptyString(row.label, `lookup response.data.rows.${i}.label`);
+  });
+  bool(data.has_more, "lookup response.data.has_more");
+  return outer;
+}
+
 function assertDomain(value, fingerprint) {
   record(value, "domain");
   if (value.domain_fingerprint !== fingerprint) throw new CanonicalWireError("domain.domain_fingerprint", "differs from manifest fingerprint");
@@ -152,6 +202,30 @@ function assertDomain(value, fingerprint) {
   record(value.source.columns, "domain.source.columns");
   array(value.source.fields, "domain.source.fields").forEach((field) => nonEmptyString(field, "domain.source.field"));
   return value;
+}
+
+function assertDescription(value, fingerprint) {
+  const outer = record(value, "description");
+  const data = outer.ok === true && outer.data && typeof outer.data === "object" && !Array.isArray(outer.data)
+    ? outer.data : outer;
+  record(data, "description.data");
+  nonEmptyString(data.name, "description.name");
+  nonEmptyString(data.fingerprint, "description.fingerprint");
+  if (fingerprint !== undefined && data.fingerprint !== fingerprint) {
+    throw new CanonicalWireError("description.fingerprint", "differs from manifest fingerprint");
+  }
+  array(data.fields, "description.fields").forEach((field, i) => {
+    record(field, `description.fields.${i}`);
+    nonEmptyString(field.path, `description.fields.${i}.path`);
+    nonEmptyString(field.type, `description.fields.${i}.type`);
+  });
+  if (data.associations !== undefined) {
+    array(data.associations, "description.associations").forEach((assoc, i) => {
+      record(assoc, `description.associations.${i}`);
+      nonEmptyString(assoc.path, `description.associations.${i}.path`);
+    });
+  }
+  return data;
 }
 
 function assertError(value) {
@@ -346,13 +420,16 @@ function buildRemoteRequest(fingerprint, query, requestId) {
 
 function createCanonicalClient(options = {}) {
   const baseUrl = safePath((options.baseUrl ?? "/api/v1/selecto").replace(/\/+$/, ""));
-  const transport = options.fetch ?? globalThis.fetch;
+  const credentials = options.credentials ?? "same-origin";
+  const transport = (options.origin !== undefined || options.bearerToken !== undefined || options.credentials !== undefined)
+    ? authenticatedFetch(options, options.origin)
+    : (options.fetch ?? globalThis.fetch);
   async function request(path, init = {}, selected = undefined) {
     const headers = new Headers(typeof options.headers === "function" ? options.headers() : options.headers);
     headers.set("accept", "application/json");
     if (init.body !== undefined) headers.set("content-type", "application/json");
     new Headers(init.headers).forEach((value, key) => headers.set(key, value));
-    const response = await transport(safePath(path), {...init, headers, credentials: "same-origin", redirect: "error"});
+    const response = await transport(safePath(path), {...init, headers, credentials, redirect: "error"});
     const maxBytes = selected?.exact ? Number.POSITIVE_INFINITY : selected ? (response.ok ? 262144 : 8192) : Number.POSITIVE_INFINITY;
     const payload = await response.arrayBuffer().then((bytes) => parseStrictJSON(new TextDecoder("utf-8", {fatal:true,ignoreBOM:!!selected}).decode(bytes), {maxBytes, tokens: !!selected})).catch((error) => {
       if (error?.name === "AbortError") throw error;
@@ -370,6 +447,37 @@ function createCanonicalClient(options = {}) {
     async catalog(signal) { return assertCatalog((await request(options.catalogPath ?? `${baseUrl}/catalog`, {signal})).payload); },
     async manifest(path = `${baseUrl}/`, signal) { return assertManifest((await request(path, {signal})).payload); },
     async domain(manifest, signal) { return assertDomain((await request(routePath(manifest, "getDomain", "GET"), {signal})).payload, manifest.domain.fingerprint); },
+    async describe(manifest, signal) { return assertDescription((await request(routePath(manifest, "describeDomain", "GET"), {signal})).payload, manifest.domain.fingerprint); },
+    async lookup(manifest, lookupRequest, requestOptions = {}) {
+      assertManifest(manifest);
+      const body = {
+        format: "selecto.lookup",
+        format_version: 1,
+        ...(requestOptions.pinDomain === true ? {domain: {fingerprint: requestOptions.fingerprint ?? manifest.domain.fingerprint}} : {}),
+        ...(requestOptions.requestId ? {request_id: requestOptions.requestId} : {}),
+        ...lookupRequest,
+      };
+      const result = await request(routePath(manifest, "lookupDomain", "POST"), {method: "POST", body: JSON.stringify(body), signal: requestOptions.signal});
+      return assertLookupResult(result.payload);
+    },
+    async write(manifest, writeRequest, requestOptions = {}) {
+      assertManifest(manifest);
+      const headers = requestOptions.ifMatch ? {"If-Match": String(requestOptions.ifMatch)} : undefined;
+      const result = await request(routePath(manifest, "writeDomain", "POST"), {method: "POST", body: JSON.stringify(writeRequest), headers, signal: requestOptions.signal});
+      return result.payload;
+    },
+    async previewAction(manifest, actionName, actionRequest, requestOptions = {}) {
+      assertManifest(manifest);
+      const headers = requestOptions.ifMatch ? {"If-Match": String(requestOptions.ifMatch)} : undefined;
+      const result = await request(actionRoutePath(manifest, "previewAction", actionName), {method: "POST", body: JSON.stringify(actionRequest), headers, signal: requestOptions.signal});
+      return result.payload;
+    },
+    async executeAction(manifest, actionName, actionRequest, requestOptions = {}) {
+      assertManifest(manifest);
+      const headers = requestOptions.ifMatch ? {"If-Match": String(requestOptions.ifMatch)} : undefined;
+      const result = await request(actionRoutePath(manifest, "executeAction", actionName), {method: "POST", body: JSON.stringify(actionRequest), headers, signal: requestOptions.signal});
+      return result.payload;
+    },
     async metadata(path, signal) { return (await request(path, {signal})).payload; },
     async query(manifest, query, requestOptions = {}) {
       assertManifest(manifest);
@@ -445,7 +553,7 @@ function createCanonicalClient(options = {}) {
       const headers = new Headers(typeof options.headers === "function" ? options.headers() : options.headers);
       headers.set("accept", explorerExportMediaTypes[format]);
       headers.set("content-type", "application/json");
-      const response = await transport(safePath(routePath(manifest, "queryExplorer", "POST")), {method: "POST", body: JSON.stringify(envelope), headers, credentials: "same-origin", redirect: "error", signal: requestOptions.signal});
+      const response = await transport(safePath(routePath(manifest, "queryExplorer", "POST")), {method: "POST", body: JSON.stringify(envelope), headers, credentials, redirect: "error", signal: requestOptions.signal});
       const bytes = await response.arrayBuffer();
       if (!response.ok) {
         let decoded;
@@ -1108,7 +1216,7 @@ function assertExplorerResult(value, {features, query = {}, requestId} = {}) {
   return value;
 }
 
-return {CanonicalWireError,CanonicalHttpError,nestedDetailRefusal,markNestedDetailRefusal,safePath,record,nonEmptyString,integer,keys,assertCatalog,assertManifest,routePath,assertDomain,assertError,assertColumn,assertPeriodOn,AS_OF_TOKENS,assertAsOf,assertScalar,assertQueryResult,assertExactResultNumbers,buildRemoteRequest,createCanonicalClient,assertUnicode,parseStrictJSON,canonicalRootFields,assertRootPredicateFeatures,assertRootScalar,assertRootPredicateQuery,assertTimezone,buildRootPredicateRequest,parseCanonicalRequestText,assertRootPredicateResult,assertNestedDetailFeatures,nestedDetailContext,encodeNestedDetailContext,assertNestedDetailScalar,assertNestedDetailQuery,buildNestedDetailRequest,parseNestedDetailRequestText,assertNestedDetailResult,EXPLORER_PROFILE,explorerExportMediaTypes,explorerFieldTypes,explorerGroupFormats,explorerAggregates,assertExplorerFeatures,buildExplorerRequest,assertExplorerResult};
+return {CanonicalWireError,CanonicalHttpError,nestedDetailRefusal,markNestedDetailRefusal,safePath,record,nonEmptyString,integer,keys,authenticatedFetch,assertCatalog,assertManifest,routePath,actionRoutePath,assertLookupResult,assertDomain,assertDescription,assertError,assertColumn,assertPeriodOn,AS_OF_TOKENS,assertAsOf,assertScalar,assertQueryResult,assertExactResultNumbers,buildRemoteRequest,createCanonicalClient,assertUnicode,parseStrictJSON,canonicalRootFields,assertRootPredicateFeatures,assertRootScalar,assertRootPredicateQuery,assertTimezone,buildRootPredicateRequest,parseCanonicalRequestText,assertRootPredicateResult,assertNestedDetailFeatures,nestedDetailContext,encodeNestedDetailContext,assertNestedDetailScalar,assertNestedDetailQuery,buildNestedDetailRequest,parseNestedDetailRequestText,assertNestedDetailResult,EXPLORER_PROFILE,explorerExportMediaTypes,explorerFieldTypes,explorerGroupFormats,explorerAggregates,assertExplorerFeatures,buildExplorerRequest,assertExplorerResult};
 })();
 global.SelectoExplorerClient = (function() {
 const canonical = global.SelectoCanonicalClient;
@@ -1476,7 +1584,10 @@ async function selectHostTransport(options = {}) {
   const path = canonical.safePath(catalogPath ?? `${String(baseUrl).replace(/\/+$/, "")}/catalog`);
   const headers = new Headers(typeof options.headers === "function" ? options.headers() : options.headers);
   headers.set("accept", "application/json");
-  const response = await (options.fetch ?? globalThis.fetch)(path, {headers, credentials: "same-origin", redirect: "error", signal});
+  const transport = (options.origin !== undefined || options.bearerToken !== undefined || options.credentials !== undefined)
+    ? canonical.authenticatedFetch(options, options.origin)
+    : (options.fetch ?? globalThis.fetch);
+  const response = await transport(path, {headers, credentials: options.credentials ?? "same-origin", redirect: "error", signal});
   if ([404, 405, 410].includes(response.status)) return "spa";
   if (!response.ok) throw new canonical.CanonicalHttpError(response.status, {error: {code: "transport_selection_failed", message: `canonical catalog probe failed (${response.status})`}});
   let body;
@@ -1508,8 +1619,9 @@ const detailProfile = Object.freeze({
   id: "remote_query.v1",
   accepts({manifest, entry}) { return manifest.profiles.includes("remote_query.v1") && typeof entry.explorer_metadata === "string"; },
   async discover({client, entry, manifest, canonicalDomain, signal}) {
-    const metadata = assertExplorerMetadata(await client.metadata(entry.explorer_metadata, signal), manifest, entry, canonicalDomain);
-    return {profile: "remote_query.v1", entry, manifest, canonicalDomain, metadata,
+    const domain = canonicalDomain ?? await client.domain(manifest, signal);
+    const metadata = assertExplorerMetadata(await client.metadata(entry.explorer_metadata, signal), manifest, entry, domain);
+    return {profile: "remote_query.v1", entry, manifest, canonicalDomain: domain, metadata,
       binding: {fingerprint: metadata.domain.fingerprint, publication: metadata.domain.publication}};
   },
   describe(context) { return toExplorerDescriptor(context.metadata); },
@@ -2359,28 +2471,51 @@ const explorerProfile = Object.freeze({
  * `metadata.canonical.unsupported`; unsupported intent is refused explicitly.
  */
 function createCanonicalHostAdapter(options = {}) {
-  const {profiles = [explorerProfile, detailProfile], supersede = false, ...clientOptions} = options;
+  const {profiles = [explorerProfile, detailProfile], supersede = false, cacheDiscovery = false, listConcurrency = 4, ...clientOptions} = options;
   if (!Array.isArray(profiles) || !profiles.length) throw new TypeError("At least one canonical profile strategy is required");
   if (![false, "domain", "adapter"].includes(supersede)) throw new TypeError("supersede must be false, \"domain\" or \"adapter\"");
   const client = canonical.createCanonicalClient(clientOptions);
   const explorer = createExplorerClient(clientOptions);
   const bindings = new Map();
+  const discovered = new Map();
   const sequences = new Map();
   const inflight = new Map();
 
-  async function discover(id, signal) {
-    const catalog = await client.catalog(signal);
-    const entry = catalog.domains.find((domain) => domain.id === id);
-    if (!entry) refuse("domainId", "domain is unavailable in the current publication", "operation_forbidden");
+  async function discoverEntry(entry, signal) {
     const manifest = await client.manifest(entry.manifest, signal);
     const strategy = profiles.find((profile) => profile.accepts({entry, manifest}));
     if (!strategy) refuse("domainId", "the host advertises no supported canonical explorer profile", "operation_unsupported");
     // The built-in Explorer strategy binds the public features directly to the
-    // manifest. A host can keep the physical domain private. Always validate
-    // advertised documents, and retain full discovery for other strategies.
-    const privateDomain = strategy === explorerProfile && !manifest.routes.some(route => route.operation_id === "getDomain");
+    // manifest. A host can keep the physical domain private (omitting getDomain
+    // or publishing caller-scoped describeDomain instead). Always validate
+    // advertised full-domain documents, and retain full discovery for other strategies.
+    const privateDomain = strategy === explorerProfile && (
+      !manifest.routes.some((route) => route.operation_id === "getDomain")
+      || manifest.routes.some((route) => route.operation_id === "describeDomain")
+    );
     const canonicalDomain = privateDomain ? undefined : await client.domain(manifest, signal);
-    return {strategy, context: await strategy.discover({client, entry, manifest, canonicalDomain, signal})};
+    const context = await strategy.discover({client, entry, manifest, canonicalDomain, signal});
+    const resolved = {strategy, context};
+    if (cacheDiscovery) discovered.set(entry.id, resolved);
+    return resolved;
+  }
+  async function discover(id, signal) {
+    const catalog = await client.catalog(signal);
+    const entry = catalog.domains.find((domain) => domain.id === id);
+    if (!entry) refuse("domainId", "domain is unavailable in the current publication", "operation_forbidden");
+    return discoverEntry(entry, signal);
+  }
+  async function mapWithConcurrency(items, limit, worker) {
+    const results = new Array(items.length);
+    const count = Math.max(1, Math.min(limit, items.length || 1));
+    let next = 0;
+    await Promise.all(Array.from({length: count}, async () => {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await worker(items[index], index);
+      }
+    }));
+    return results;
   }
   function describe(id, {strategy, context}) {
     const descriptor = strategy.describe(context);
@@ -2390,7 +2525,8 @@ function createCanonicalHostAdapter(options = {}) {
   // The live discovery must match the publication, profile and features
   // revision the UI loaded; drift is refused before any query (visible re-bind).
   async function bound(request, signal) {
-    const {strategy, context} = await discover(request.domainId, signal);
+    const cached = cacheDiscovery ? discovered.get(request.domainId) : undefined;
+    const {strategy, context} = cached ?? await discover(request.domainId, signal);
     const loaded = bindings.get(request.domainId);
     if (loaded && loaded.profile !== context.profile) refuse("request", "the host's explorer profile changed; reload the domain", "stale_domain_fingerprint");
     if (loaded && loaded.revision !== undefined && loaded.revision !== context.binding.revision) refuse("request", "the host's explorer features changed; reload the domain", "stale_explorer_features");
@@ -2409,9 +2545,14 @@ function createCanonicalHostAdapter(options = {}) {
     profiles: profiles.map((profile) => profile.id),
     /** The publication identity a domain is bound to, as loaded by the UI. */
     binding(id) { const value = bindings.get(id); return value ? {...value} : undefined; },
+    /** Clear cached discovery and bindings (call on tenant/identity switch or 409 reload). */
+    invalidateCache(id) {
+      if (id === undefined) { discovered.clear(); bindings.clear(); }
+      else { discovered.delete(id); bindings.delete(id); }
+    },
     async listDomains(requestOptions = {}) {
       const catalog = await client.catalog(requestOptions.signal);
-      return Promise.all(catalog.domains.map(async (entry) => describe(entry.id, await discover(entry.id, requestOptions.signal))));
+      return mapWithConcurrency(catalog.domains, listConcurrency, async (entry) => describe(entry.id, await discoverEntry(entry, requestOptions.signal)));
     },
     async getDomain(id, requestOptions = {}) { return describe(id, await discover(id, requestOptions.signal)); },
     async execute(request, requestOptions = {}) {
@@ -2429,7 +2570,15 @@ function createCanonicalHostAdapter(options = {}) {
       try {
         const {strategy, context, effective} = await bound(request, controller.signal);
         const query = strategy.translate(effective, context);
-        const envelope = await strategy.run(client, context, query, {signal: controller.signal, requestId: requestOptions.requestId});
+        let envelope;
+        try {
+          envelope = await strategy.run(client, context, query, {signal: controller.signal, requestId: requestOptions.requestId});
+        } catch (error) {
+          if (cacheDiscovery && error instanceof canonical.CanonicalHttpError && error.status === 409) {
+            discovered.delete(request.domainId);
+          }
+          throw error;
+        }
         if (key !== null && sequences.get(key) !== sequence) throw new StaleResultError();
         if (controller.signal.aborted) throw controller.signal.reason ?? new StaleResultError("request cancelled");
         return strategy.toResponse(envelope, effective, context);
@@ -2686,7 +2835,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
   const MAX_RELATION_DEPTH = 4;
   const TEMPORAL_TYPES = new Set(["date", "datetime", "naive_datetime", "utc_datetime", "epoch_datetime"]);
   const NUMERIC_TYPES = new Set(["integer", "decimal", "float", "number"]);
-  const CURL_AUTH_MODES = new Set(["basic", "cookie", "none"]);
+  const CURL_AUTH_MODES = new Set(["basic", "bearer", "cookie", "none"]);
   const QUERY_RESPONSE_FORMATS = [
     {id: "json", label: "JSON", mediaType: "application/json", extension: "json"},
     {id: "csv", label: "CSV", mediaType: "text/csv", extension: "csv"},
@@ -2845,7 +2994,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
   function normalizeCurlAuth(value, fallback) {
     const candidate = String(value || fallback || "cookie").trim().toLowerCase();
     if (!CURL_AUTH_MODES.has(candidate)) {
-      throw new Error("The API console cURL authentication mode must be basic, cookie, or none.");
+      throw new Error("The API console cURL authentication mode must be basic, bearer, cookie, or none.");
     }
     return candidate;
   }
@@ -2855,6 +3004,12 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       return {
         args: ["  --basic", "  --user 'YOUR_USERNAME:YOUR_PASSWORD'"],
         help: "Replace the username and password placeholders with your credentials. cURL sends them using HTTP Basic authentication over HTTPS.",
+      };
+    }
+    if (mode === "bearer") {
+      return {
+        args: ["  --header 'Authorization: Bearer YOUR_SIGNET_WARRANT'"],
+        help: "Replace YOUR_SIGNET_WARRANT with a short-lived Signet warrant or bearer token. Never store warrants in scripts or URLs.",
       };
     }
     if (mode === "none") {
@@ -3040,6 +3195,11 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       }
     };
     const domainPath = route("getDomain", `${normalizedBase}/domain`);
+    const describeRoute = routes.find((item) => item
+      && item.operation_id === "describeDomain"
+      && String(item.method || "GET").toUpperCase() === "GET"
+      && String(item.path || "").startsWith("/"));
+    const describePath = describeRoute ? route("describeDomain", normalizedBase) : "";
     const openapiPath = route("getOpenApi", `${normalizedBase}/openapi.json`);
     const queryPath = route("queryDomain", `${normalizedBase}/query`);
     const writePath = route("writeDomain", `${normalizedBase}/write`);
@@ -3064,18 +3224,61 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         // Keep the same-origin fallback.
       }
     }
-    const [domain, openapi] = await Promise.all([fetchJSON(domainPath), fetchJSON(openapiPath)]);
-    const advertisedAccess = manifest && manifest.access && typeof manifest.access === "object"
-      ? manifest.access : {};
-    const access = {
-      read: advertisedAccess.read !== false,
-      write: advertisedAccess.write !== false,
-      action: advertisedAccess.action !== false,
-      importer: advertisedAccess.importer === true,
-    };
+    const previewRoute = routes.find((item) => item && item.operation_id === "previewAction");
+    let previewActionPath = "";
+    if (previewRoute && typeof previewRoute.path === "string" && previewRoute.path.endsWith("/actions/{action}/preview")) {
+      const prefix = previewRoute.path.slice(0, -"/{action}/preview".length);
+      try {
+        normalizeAPIBase(prefix);
+        previewActionPath = previewRoute.path;
+      } catch (_error) {
+        previewActionPath = "";
+      }
+    }
+    const lookupRoute = routes.find((item) => item
+      && item.operation_id === "lookupDomain"
+      && String(item.method || "POST").toUpperCase() === "POST"
+      && String(item.path || "").startsWith("/"));
+    const lookupPath = lookupRoute ? route("lookupDomain", "") : "";
+    let domain = null;
+    let description = null;
+    let sourceKind = "domain";
+    let openapi;
+    if (describePath) {
+      const [rawDescription, openapiDoc] = await Promise.all([fetchJSON(describePath), fetchJSON(openapiPath)]);
+      description = global.SelectoCanonicalClient
+        ? global.SelectoCanonicalClient.assertDescription(rawDescription, manifest?.domain?.fingerprint)
+        : (rawDescription && rawDescription.ok === true && isPlainObject(rawDescription.data) ? rawDescription.data : rawDescription);
+      openapi = openapiDoc;
+      sourceKind = "description";
+    } else {
+      const [domainDoc, openapiDoc] = await Promise.all([fetchJSON(domainPath), fetchJSON(openapiPath)]);
+      domain = domainDoc;
+      openapi = openapiDoc;
+    }
+    let access;
+    if (sourceKind === "description") {
+      // Caller-scoped descriptions govern capabilities strictly: read-only warrants
+      // omit writes and actions, so those surfaces stay disabled.
+      access = {
+        read: true,
+        write: Boolean(description.writes && typeof description.writes === "object" && Object.keys(description.writes).length > 0),
+        action: Array.isArray(description.actions) && description.actions.length > 0,
+        importer: false,
+      };
+    } else {
+      const advertisedAccess = manifest && manifest.access && typeof manifest.access === "object"
+        ? manifest.access : {};
+      access = {
+        read: advertisedAccess.read !== false,
+        write: advertisedAccess.write !== false,
+        action: advertisedAccess.action !== false,
+        importer: advertisedAccess.importer === true,
+      };
+    }
     const queryResponseFormats = discoverQueryResponseFormats(openapi, queryPath);
     const resourceDateFormats = discoverResourceDateFormats(openapi, resourcePath);
-    return {base: normalizedBase, manifest, domain, openapi, queryPath, resourcePath, writePath, actionPath, access, queryResponseFormats, resourceDateFormats};
+    return {base: normalizedBase, manifest, domain, description, describePath, sourceKind, openapi, queryPath, resourcePath, writePath, lookupPath, actionPath, previewActionPath, access, queryResponseFormats, resourceDateFormats};
   }
 
   function humanize(value) {
@@ -3225,6 +3428,134 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       withheld.has(parts.slice(0, index + 1).join(".")))).sort(compareSemanticFields);
   }
 
+  function descriptionAssociationMaps(description) {
+    const joins = {};
+    const manyPaths = new Set();
+    (Array.isArray(description?.associations) ? description.associations : []).forEach((assoc) => {
+      if (!assoc || typeof assoc.path !== "string" || !assoc.path) return;
+      joins[assoc.path] = {name: assoc.label || humanize(assoc.path), cardinality: assoc.cardinality};
+      if (assoc.cardinality === "many") manyPaths.add(assoc.path);
+    });
+    return {joins, manyPaths};
+  }
+
+  function collectFieldsFromDescription(description) {
+    const {joins} = descriptionAssociationMaps(description);
+    const output = [];
+    (Array.isArray(description?.fields) ? description.fields : []).forEach((field) => {
+      if (!field || typeof field.path !== "string" || !field.path) return;
+      const segments = field.path.split(".");
+      const name = segments.at(-1);
+      const prefix = segments.slice(0, -1).join(".");
+      const rawLabel = typeof field.label === "string" && field.label.trim() ? field.label.trim() : "";
+      const leafLabel = rawLabel && rawLabel !== field.path ? rawLabel : humanize(name);
+      const choices = Array.isArray(field.choices)
+        ? field.choices.map((choice) => ({value: String(choice.value), label: String(choice.label ?? choice.value)}))
+        : null;
+      output.push({
+        path: field.path,
+        name,
+        label: prefix ? `${relationshipLabel(prefix, joins)}: ${leafLabel}` : leafLabel,
+        ...fieldSection(field.path, leafLabel, joins),
+        type: String(field.type || "string").toLowerCase(),
+        selectable: field.select !== false,
+        filterable: Array.isArray(field.filter) && field.filter.length > 0,
+        sortable: Boolean(field.sort),
+        advertisedOperators: Array.isArray(field.filter) ? field.filter.slice() : null,
+        pickerHidden: false,
+        ...(choices ? {filterChoices: choices} : {}),
+      });
+    });
+    return output.sort(compareSemanticFields);
+  }
+
+  function descriptionWriteContract(description) {
+    const rawWrites = description && isPlainObject(description.writes) ? description.writes : null;
+    if (!rawWrites) return {operations: {}, fields: {}};
+    const operations = {};
+    const fields = {};
+    const ensureField = (name) => (fields[name] || (fields[name] = {insertable: false, updatable: false, required: false, requiredFor: new Set()}));
+    ["insert", "update", "upsert", "delete"].forEach((op) => {
+      const spec = rawWrites[op];
+      if (!spec || typeof spec !== "object") return;
+      operations[op] = {
+        enabled: true,
+        bulk: Boolean(spec.bulk),
+        returning: Array.isArray(spec.returning) ? spec.returning.slice() : [],
+        conflict_targets: Array.isArray(spec.conflict_targets) ? spec.conflict_targets : [],
+        row_revision: spec.row_revision || null,
+      };
+      const isInsert = op === "insert" || op === "upsert";
+      (Array.isArray(spec.fields) ? spec.fields : []).forEach((name) => {
+        if (typeof name !== "string" || !name) return;
+        const entry = ensureField(name);
+        if (isInsert) entry.insertable = true;
+        else if (op === "update") entry.updatable = true;
+      });
+      (Array.isArray(spec.required) ? spec.required : []).forEach((name) => {
+        if (typeof name !== "string" || !name) return;
+        const entry = ensureField(name);
+        if (isInsert) entry.insertable = true;
+        entry.required = true;
+        entry.requiredFor.add(op);
+      });
+    });
+    return {operations, fields};
+  }
+
+  function descriptionActionsCatalog(description) {
+    if (!Array.isArray(description?.actions)) return [];
+    return description.actions.filter((action) => action && typeof action.name === "string" && action.name).map((action) => ({
+      id: action.name,
+      label: action.label || humanize(action.name),
+      does: action.does || "update",
+      remoteWriteV1: true,
+      targetsSpec: isPlainObject(action.targets) ? action.targets : null,
+      returning: Array.isArray(action.returning) ? action.returning.slice() : [],
+      confirmation: isPlainObject(action.confirmation) ? action.confirmation : null,
+      inputs: (Array.isArray(action.inputs) ? action.inputs : []).map((input) => ({
+        id: input.name,
+        label: input.label || humanize(input.name),
+        type: Array.isArray(input.choices) && input.choices.length ? "select"
+          : (NUMERIC_TYPES.has(String(input.type || "").toLowerCase()) ? "number" : "text"),
+        value_type: String(input.type || "string").toLowerCase(),
+        required: Boolean(input.required),
+        default: input.default,
+        lookup: input.lookup || null,
+        ...(Array.isArray(input.choices) ? {options: input.choices.map((c) => ({value: String(c.value), label: String(c.label ?? c.value)}))} : {}),
+      })),
+    }));
+  }
+
+  function collectFilterFieldsFromDescription(fields) {
+    return fields.filter((field) => field.filterable !== false).sort(compareSemanticFields);
+  }
+
+  function descriptionQueryLibrary(description) {
+    const mapByName = (list) => {
+      const result = {};
+      (Array.isArray(list) ? list : []).forEach((entry) => {
+        if (!entry || typeof entry.name !== "string" || !entry.name) return;
+        const params = {};
+        (Array.isArray(entry.parameters) ? entry.parameters : []).forEach((param) => {
+          if (param && typeof param.name === "string" && param.name) params[param.name] = param;
+        });
+        result[entry.name] = {
+          label: entry.label || humanize(entry.name),
+          description: entry.description || "",
+          ...(Array.isArray(entry.parameters) ? {parameters: params} : {}),
+        };
+      });
+      return result;
+    };
+    return {
+      projections: mapByName(description?.projections),
+      views: mapByName(description?.views),
+      segments: mapByName(description?.segments),
+      orderings: mapByName(description?.orderings),
+    };
+  }
+
   function collectFilterFields(domain, fields) {
     const components = explorerComponents(domain);
     const hidden = Array.isArray(components.filter_picker_hidden_paths)
@@ -3259,6 +3590,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
   // Choice filters offer the choice operators their field type accepts (not_in wherever in
   // is): a boolean Yes/No choice gets equals and does not equal, never one of.
   function operatorsForField(field, advertised = []) {
+    if (Array.isArray(field?.advertisedOperators)) {
+      return field.advertisedOperators.slice();
+    }
     if (!Array.isArray(field && field.filterChoices)) return operatorsForType(field.type, advertised);
     const accepted = new Set(operatorsForType(field.type, advertised));
     return ["eq", ...(accepted.has("on") ? ["on"] : []), "ne", "in", "not_in", "is_null", "not_null"].filter((op) =>
@@ -3321,8 +3655,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
   }
 
   function writeFieldRequired(rule, operation) {
-    return ["insert", "upsert"].includes(String(operation || "").toLowerCase())
-      && Boolean(rule && rule.required);
+    const op = String(operation || "").toLowerCase();
+    if (rule && rule.requiredFor instanceof Set) return rule.requiredFor.has(op);
+    return ["insert", "upsert"].includes(op) && Boolean(rule && rule.required);
   }
 
   function writeRequiredValueMissing(included, value) {
@@ -3565,15 +3900,42 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
 
   class APIConsole {
     constructor(root, options = {}) {
+      const trustedConfig = Object.assign(
+        {},
+        isPlainObject(global.SELECTO_API_CONSOLE_CONFIG) ? global.SELECTO_API_CONSOLE_CONFIG : {},
+        isPlainObject(options) ? options : {},
+      );
       this.root = root;
-      this.asOfNow = options.now || (() => new Date());
+      this.asOfNow = trustedConfig.now || (() => new Date());
       this.asOfPickerModes = {};
-      this.base = root.dataset.apiBase || standaloneOption("api");
-      this.title = root.dataset.title || standaloneOption("title") || "API Console";
-      this.curlAuth = normalizeCurlAuth(root.dataset.curlAuth, standaloneOption("curl_auth"));
+      this.origin = trustedConfig.origin !== undefined ? String(trustedConfig.origin) : undefined;
+      this.bearerToken = trustedConfig.bearerToken;
+      this.credentials = trustedConfig.credentials || (this.origin !== undefined || this.bearerToken !== undefined ? "omit" : "same-origin");
+      this.customFetch = trustedConfig.fetch;
+      const usesTrustedAuth = this.origin !== undefined || this.bearerToken !== undefined;
+      // Never accept ?api= from URL query parameters when a bearer token or cross-origin
+      // target is configured, preventing query-string token redirection.
+      this.base = usesTrustedAuth
+        ? (trustedConfig.apiBase || root.dataset.apiBase || "/api/v1/selecto")
+        : (trustedConfig.apiBase || root.dataset.apiBase || standaloneOption("api"));
+      this.title = trustedConfig.title || root.dataset.title || standaloneOption("title") || "API Console";
+      this.curlAuth = normalizeCurlAuth(
+        trustedConfig.curlAuth || root.dataset.curlAuth,
+        usesTrustedAuth ? "bearer" : standaloneOption("curl_auth"),
+      );
       this.csrfToken = String(root.dataset.csrfToken || "");
       this.links = parseHeaderLinks(root.dataset.links);
       this.domain = null;
+      this.description = null;
+      this.describePath = "";
+      this.sourceKind = "domain";
+      this.descriptionJoins = {};
+      this.descriptionManyAssociations = new Set();
+      this.descriptionLibrary = {projections: {}, views: {}, segments: {}, orderings: {}};
+      this.descriptionWrites = {operations: {}, fields: {}};
+      this.descriptionActions = [];
+      this.lookupPath = "";
+      this.previewActionPath = "";
       this.manifest = null;
       this.openapi = null;
       this.periodPrecisions = new WeakMap();
@@ -3642,27 +4004,57 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         this.base = discovery.base;
         this.manifest = discovery.manifest;
         this.domain = discovery.domain;
+        this.description = discovery.description || null;
+        this.describePath = discovery.describePath || "";
+        this.sourceKind = discovery.sourceKind || "domain";
+        if (this.sourceKind === "description") {
+          const maps = descriptionAssociationMaps(this.description);
+          this.descriptionJoins = maps.joins;
+          this.descriptionManyAssociations = maps.manyPaths;
+          this.descriptionLibrary = descriptionQueryLibrary(this.description);
+          this.descriptionWrites = descriptionWriteContract(this.description);
+          this.descriptionActions = descriptionActionsCatalog(this.description);
+        } else {
+          this.descriptionJoins = {};
+          this.descriptionManyAssociations = new Set();
+          this.descriptionLibrary = {projections: {}, views: {}, segments: {}, orderings: {}};
+          this.descriptionWrites = {operations: {}, fields: {}};
+          this.descriptionActions = [];
+        }
         this.openapi = discovery.openapi;
         this.queryPath = discovery.queryPath;
         this.resourcePath = discovery.resourcePath;
         this.writePath = discovery.writePath;
+        this.lookupPath = discovery.lookupPath || "";
         this.actionPath = discovery.actionPath;
+        this.previewActionPath = discovery.previewActionPath || "";
         this.access = discovery.access;
         this.queryResponseFormats = discovery.queryResponseFormats;
         this.remoteMode = Array.isArray(this.manifest.profiles) && this.manifest.profiles.includes("remote_query.v1");
+        const sharedTransport = {
+          ...(this.customFetch ? {fetch: this.customFetch} : {}),
+          ...(this.origin !== undefined ? {origin: this.origin} : {}),
+          ...(this.credentials !== "same-origin" ? {credentials: this.credentials} : {}),
+          ...(this.bearerToken !== undefined ? {bearerToken: this.bearerToken} : {}),
+        };
         if (this.remoteMode) {
           global.SelectoCanonicalClient.assertManifest(this.manifest);
-          global.SelectoCanonicalClient.assertDomain(this.domain, this.manifest.domain.fingerprint);
+          if (this.sourceKind === "description") {
+            global.SelectoCanonicalClient.assertDescription(this.description, this.manifest.domain.fingerprint);
+          } else {
+            global.SelectoCanonicalClient.assertDomain(this.domain, this.manifest.domain.fingerprint);
+          }
           const catalogRoute = this.manifest.routes.find((route) => route.operation_id === "getDomainCatalog" && route.method === "GET");
           this.canonicalClient = global.SelectoCanonicalClient.createCanonicalClient({
             baseUrl: this.base,
             ...(catalogRoute ? {catalogPath: catalogRoute.path} : {}),
-            headers: () => ({"X-CSRF-Token": this.csrfToken}),
+            ...sharedTransport,
+            headers: () => (this.csrfToken ? {"X-CSRF-Token": this.csrfToken} : {}),
           });
           const metadataRoute = this.manifest.routes.find((route) => route.operation_id === "getExplorerMetadata" && route.method === "GET");
           if (metadataRoute) {
             this.explorerMetadata = global.SelectoExplorerClient.assertExplorerMetadata(
-              await this.canonicalClient.metadata(metadataRoute.path), this.manifest, undefined, this.domain,
+              await this.canonicalClient.metadata(metadataRoute.path), this.manifest, undefined, this.domain || undefined,
             );
             if (catalogRoute) {
               const catalog = await this.canonicalClient.catalog();
@@ -3678,7 +4070,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         if (this.remoteMode) {
           const catalogRoute = this.manifest.routes.find((route) => route.operation_id === "getDomainCatalog" && route.method === "GET");
           this.explorerClient = global.SelectoExplorerClient.createExplorerClient({baseUrl:this.base,
-            ...(catalogRoute ? {catalogPath:catalogRoute.path} : {}),headers:() => ({"X-CSRF-Token":this.csrfToken})});
+            ...(catalogRoute ? {catalogPath:catalogRoute.path} : {}),...sharedTransport,headers:() => (this.csrfToken ? {"X-CSRF-Token":this.csrfToken} : {})});
           if (this.explorerMetadata && this.manifest.profiles.includes("remote_query.v2")) this.rootPredicateContext = await this.explorerClient.getRootPredicateContext(this.explorerMetadata.domain.id);
           if (this.manifest.routes.some(route => route.operation_id === "getNestedDetailFeatures" && route.method === "GET")) {
             try {
@@ -3688,16 +4080,20 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
             } catch (error) { this.nestedAvailabilityError = error.message; this.nestedAvailabilityRefusal = this.nestedDiscoveryFailure(error); }
           }
         }
+        this.fields = this.sourceKind === "description"
+          ? collectFieldsFromDescription(this.description)
+          : collectFields(discovery.domain);
+        this.fieldMap = new Map(this.fields.map((field) => [field.path, field]));
+        this.filterFields = this.sourceKind === "description"
+          ? collectFilterFieldsFromDescription(this.fields)
+          : collectFilterFields(discovery.domain, this.fields);
+        this.filterFieldMap = new Map(this.filterFields.map((field) => [field.path, field]));
         await this.discoverAggregates();
         this.resourceDateFormats = discovery.resourceDateFormats || {values: [], defaultValue: ""};
         this.state.responseFormat = this.queryResponseFormats[0].id;
         this.state.responseFilename = suggestedDownloadFilename(
-          this.domain.name, this.responseFormat(this.state.responseFormat).extension,
+          this.contractName(), this.responseFormat(this.state.responseFormat).extension,
         );
-        this.fields = collectFields(discovery.domain);
-        this.fieldMap = new Map(this.fields.map((field) => [field.path, field]));
-        this.filterFields = collectFilterFields(discovery.domain, this.fields);
-        this.filterFieldMap = new Map(this.filterFields.map((field) => [field.path, field]));
         this.seedState();
         const initialRequestRaw = new URLSearchParams(String(global.location.hash || "").replace(/^#/, "")).get("request");
         let initialRequest = null;
@@ -3758,13 +4154,54 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       }
     }
 
+    contractName() {
+      if (this.sourceKind === "description") return (this.description && (this.description.label || this.description.name)) || "Domain";
+      return (this.domain && this.domain.name) || "Domain";
+    }
+
+    contractDocument() {
+      return this.sourceKind === "description" ? this.description : this.domain;
+    }
+
+    contractQueryLibrary() {
+      return this.sourceKind === "description" ? this.descriptionLibrary : ((this.domain && this.domain.query_library) || {});
+    }
+
+    fieldTraversesManyPath(path) {
+      if (this.sourceKind === "description") {
+        const segments = String(path || "").split(".");
+        let prefix = "";
+        for (let i = 0; i < segments.length - 1; i++) {
+          prefix = prefix ? `${prefix}.${segments[i]}` : segments[i];
+          if (this.descriptionManyAssociations.has(prefix)) return true;
+        }
+        return false;
+      }
+      return fieldTraversesMany(this.domain, path);
+    }
+
+    transportFetch(url, init) {
+      const baseFetch = this.customFetch || global.fetch;
+      if (this.origin !== undefined || this.bearerToken !== undefined || this.credentials !== "same-origin") {
+        if (global.SelectoCanonicalClient && typeof global.SelectoCanonicalClient.authenticatedFetch === "function") {
+          return global.SelectoCanonicalClient.authenticatedFetch({
+            fetch: baseFetch,
+            origin: this.origin,
+            credentials: this.credentials,
+            bearerToken: this.bearerToken,
+          }, this.origin)(url, init);
+        }
+      }
+      return baseFetch(url, init);
+    }
+
     async fetchJSON(url, options) {
-      const request = Object.assign({credentials: "same-origin"}, options || {});
+      const request = Object.assign({credentials: this.credentials}, options || {});
       request.headers = Object.assign({}, options && options.headers || {});
-      if (String(request.method || "GET").toUpperCase() !== "GET") {
+      if (String(request.method || "GET").toUpperCase() !== "GET" && this.csrfToken) {
         request.headers["X-CSRF-Token"] = this.csrfToken;
       }
-      const response = await fetch(url, request);
+      const response = await this.transportFetch(url, request);
       const refreshedCSRF = response.headers.get("X-CSRF-Token");
       if (refreshedCSRF) this.csrfToken = refreshedCSRF;
       const text = await response.text();
@@ -3785,15 +4222,15 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     seedState() {
-      const defaults = Array.isArray(this.domain.default_selected) ? this.domain.default_selected : [];
+      const defaults = Array.isArray(this.domain?.default_selected) ? this.domain.default_selected : [];
       const publicDefaults = defaults.filter((field) => this.fieldMap.has(field));
       if (publicDefaults.length) {
         this.state.selectedFields = publicDefaults.slice(0, 12)
           .map((path) => this.newSelectedField(path));
         return;
       }
-      const primaryKey = this.domain.source && this.domain.source.primary_key;
-      const rootFields = this.fields.filter((field) => field.relation === "Root");
+      const primaryKey = this.domain?.source?.primary_key;
+      const rootFields = this.fields.filter((field) => field.relation === "Root" && field.selectable !== false);
       const initial = [];
       if (primaryKey && this.fieldMap.has(primaryKey)) initial.push(primaryKey);
       rootFields.forEach((field) => {
@@ -3825,7 +4262,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         this.state.selectedFields = saved
           ? saved.selectedFields.map((selection) => ({...selection}))
           : this.state.selectedFields
-              .filter((selection) => !fieldTraversesMany(this.domain, selection.field))
+              .filter((selection) => !this.fieldTraversesManyPath(selection.field))
               .map((selection) => ({...selection, alias: "", format: ""}));
         this.state.subtables = [];
         this.state.configuredField = "";
@@ -4078,13 +4515,13 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
 
       this.refs = {};
       this.root.querySelectorAll("[data-sac-title]").forEach((node) => (node.textContent = this.title));
-      this.root.querySelector("[data-sac-domain-name]").textContent = this.domain.name || "Domain";
+      this.root.querySelector("[data-sac-domain-name]").textContent = this.contractName();
       this.root.querySelector("[data-sac-base]").textContent = this.base;
       this.root.querySelector("[data-sac-query-path]").textContent = this.queryPath;
       // The method choice appears only when the API offers resource GET.
       this.root.querySelector("[data-sac-query-method-group]").hidden = !this.resourcePath;
       this.root.querySelector("[data-sac-write-path]").textContent = this.writePath;
-      this.root.querySelector("[data-sac-domain-link]").href = `${this.base}/domain`;
+      this.root.querySelector("[data-sac-domain-link]").href = this.sourceKind === "description" ? this.describePath : `${this.base}/domain`;
       this.root.querySelector("[data-sac-openapi-link]").href = `${this.base}/openapi.json`;
       const importerLink = this.root.querySelector("[data-sac-importer-link]");
       importerLink.href = `${this.base}/import`;
@@ -4103,7 +4540,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         const tab = this.root.querySelector(`[data-sac-main-tab="${name}"]`);
         if (tab) tab.hidden = !allowed;
       }
-      this.root.querySelector("[data-sac-domain-json]").textContent = JSON.stringify(this.domain, null, 2);
+      this.root.querySelector("[data-sac-domain-json]").textContent = JSON.stringify(this.contractDocument(), null, 2);
       this.root.querySelector("[data-sac-openapi-json]").textContent = JSON.stringify(this.openapi, null, 2);
       this.root.querySelector("[data-sac-curl-auth-help]").textContent = curlAuthConfiguration(this.curlAuth).help;
       this.root.querySelector("[data-sac-write-curl-auth-help]").textContent = curlAuthConfiguration(this.curlAuth).help;
@@ -4140,7 +4577,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     populateLibraryControls() {
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const definitions = (kind) => Object.entries(library[kind] || {}).map(([id, spec]) => ({
         value: id,
         label: (spec && spec.label) || humanize(id),
@@ -4151,7 +4588,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     segmentOptions() {
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const segments = library.segments || {};
       const inherited = this.state.mode === "view"
         ? (((library.views || {})[this.state.view] || {}).segments || []) : [];
@@ -4164,7 +4601,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     segmentGroups() {
-      const groups = (this.domain.query_library || {}).segment_picker_groups || {};
+      const groups = this.contractQueryLibrary().segment_picker_groups || {};
       return Object.entries(groups).map(([id, spec]) => ({
         id,
         label: spec.label,
@@ -4189,7 +4626,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     effectiveSegmentIds(state = this.state) {
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       let ids = state.segments.slice();
       if (state.mode === "view") ids.push(...(((library.views || {})[state.view] || {}).segments || []));
       for (const group of this.segmentGroups()) {
@@ -4222,7 +4659,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     renderSegments(options) {
       const container = this.root.querySelector("[data-sac-segments]");
       container.replaceChildren();
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const inherited = this.state.mode === "view"
         ? (((library.views || {})[this.state.view] || {}).segments || []) : [];
       options.forEach((option) => {
@@ -4244,7 +4681,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     renderSegmentGroups() {
       const container = this.root.querySelector("[data-sac-segment-groups]");
       container.replaceChildren();
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const viewSegments = this.state.mode === "view"
         ? (((library.views || {})[this.state.view] || {}).segments || []) : [];
       for (const group of this.segmentGroups()) {
@@ -4279,7 +4716,51 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       }
     }
 
+    writeContract() {
+      return this.sourceKind === "description" ? this.descriptionWrites : ((this.domain && this.domain.writes) || {});
+    }
+
+    async lookupField(forSpec, search = "", options = {}) {
+      if (!this.lookupPath || (!this.access.write && !this.access.action)) {
+        throw new Error("Lookups require write or action permission on this domain.");
+      }
+      if (!this.canonicalClient) {
+        throw new Error("Canonical client is not initialized.");
+      }
+      return this.canonicalClient.lookup(this.manifest, {
+        for: forSpec,
+        ...(search ? {search} : {}),
+        ...(options.keys ? {keys: options.keys} : {}),
+        ...(options.with ? {with: options.with} : {}),
+        ...(options.limit !== undefined ? {limit: options.limit} : {}),
+      }, options);
+    }
+
+    async previewSelectedAction(options = {}) {
+      const model = this.buildActionRequest();
+      if (model.errors.length) throw new Error(model.errors.join(" "));
+      const action = this.selectedAction();
+      if (!action || !this.previewActionPath || !this.canonicalClient) {
+        throw new Error("Action preview is not available on this host.");
+      }
+      return this.canonicalClient.previewAction(this.manifest, action.id, model.payload, options);
+    }
+
     rootFields() {
+      if (this.sourceKind === "description") {
+        return (Array.isArray(this.description?.fields) ? this.description.fields : [])
+          .filter((field) => field && typeof field.path === "string" && !field.path.includes("."))
+          .map((field) => ({
+            name: field.path,
+            label: (field.label && field.label !== field.path) ? field.label : humanize(field.path),
+            type: String(field.type || "string").toLowerCase(),
+            column: {
+              type: field.type,
+              ...(Array.isArray(field.choices) ? {options: field.choices} : {}),
+              ...(field.lookup ? {lookup: field.lookup} : {}),
+            },
+          }));
+      }
       const source = this.domain && this.domain.source || {};
       const columns = source.columns || {};
       const names = Array.isArray(source.fields) ? source.fields : Object.keys(columns);
@@ -4322,7 +4803,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     writeOperations() {
-      const operations = this.domain && this.domain.writes && this.domain.writes.operations || {};
+      const operations = this.writeContract().operations || {};
       return ["insert", "update", "upsert", "delete"].filter((name) => {
         const spec = operations[name];
         return spec && spec.enabled;
@@ -4342,7 +4823,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     // Required root fields that host properties can be given instead of
     // (orig_id, origin_key or origin): field name to those properties.
     writeAlternatives(operation = this.writeState.operation) {
-      const fieldContract = this.domain && this.domain.writes && this.domain.writes.fields || {};
+      const fieldContract = this.writeContract().fields || {};
       const alternatives = new Map();
       this.writeExtensions(operation).forEach((spec) => spec.replaces.forEach((name) => {
         if (!writeFieldRequired(fieldContract[name], operation)) return;
@@ -4397,6 +4878,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     actionCatalog() {
+      if (this.sourceKind === "description") return this.descriptionActions;
       const operation = this.openapi && this.openapi.paths && this.openapi.paths[this.actionPath]
         && this.openapi.paths[this.actionPath].post;
       const advertised = operation && operation["x-selecto-actions"];
@@ -4517,7 +4999,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         container.append(headers);
       }
 
-      const contract = this.domain.writes || {};
+      const contract = this.writeContract();
       const fieldContract = contract.fields || {};
       const writable = this.writeFieldsForOperation(
         this.rootFields(), fieldContract, this.writeState.operation,
@@ -5095,7 +5577,8 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       if (this.queryProfile === "aggregate") return this.renderAvailableFields("group", this.aggregateGroupFields());
       this.renderAvailableFields("field", this.fields.filter((field) =>
         !field.pickerHidden
-          && (this.state.queryMethod !== "get" || !fieldTraversesMany(this.domain, field.path))
+          && field.selectable !== false
+          && (this.state.queryMethod !== "get" || !this.fieldTraversesManyPath(field.path))
       ));
     }
 
@@ -5112,7 +5595,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         this.availableGroupOpen[kind].set(group.dataset.sacAvailableGroup, group.open);
       });
       container.replaceChildren();
-      const ordered = fieldGroups(fields, this.domain.name || "Main record");
+      const ordered = fieldGroups(fields, this.contractName() || "Main record");
       let shown = 0;
       ordered.forEach(([key, group]) => {
         const headingMatches = query && `${group.label} ${key}`.toLowerCase().includes(query);
@@ -5161,7 +5644,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
 
     renderViewHelp() {
       const help = this.root.querySelector("[data-sac-view-help]");
-      const view = ((this.domain.query_library || {}).views || {})[this.state.view];
+      const view = (this.contractQueryLibrary().views || {})[this.state.view];
       if (!view) {
         help.textContent = "A view supplies its projection, segments, and default ordering.";
         return;
@@ -5174,7 +5657,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     }
 
     activeParameterSpecs() {
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       return segmentParameterSpecs(library, this.effectiveSegmentIds());
     }
 
@@ -5413,7 +5896,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         field.dataset.sacOrderField = ""; field.setAttribute("aria-label", "Sort field");
         field.disabled = named;
         if (this.queryProfile === "aggregate") {
-          fieldGroups(fields, this.domain.name || "Main record").forEach(([, group]) => {
+          fieldGroups(fields, this.contractName() || "Main record").forEach(([, group]) => {
             const options = element("optgroup", ""); options.label = group.label;
             group.fields.forEach(item => options.append(new Option(`${item.leafLabel || item.label} — ${item.path}`, item.path, false, item.path === order.field)));
             field.append(options);
@@ -5771,7 +6254,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         const field = String(selection.field || "");
         if (!field || baseline.has(field) || seen.has(field)) return;
         seen.add(field);
-        if (fieldTraversesMany(this.domain, field)) {
+        if (this.fieldTraversesManyPath(field)) {
           errors.push(`${field} crosses a to-many relationship; use POST query.`);
           return;
         }
@@ -5812,7 +6295,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         throw new Error("The chooser cannot use ordering and order_by together.");
       }
 
-      const library = this.domain && this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const draft = {
         mode: sources[0], selectedFields: [], configuredField: "",
         projection: "", view: "", segments: [], segmentChoices: {}, parameters: {}, filters: [],
@@ -6980,7 +7463,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
 
       const operation = payload.operation;
       const fields = new Map(this.rootFields().map((field) => [field.name, field]));
-      const contract = this.domain && this.domain.writes || {};
+      const contract = this.writeContract();
       const permission = ["insert", "upsert"].includes(operation) ? "insertable" : "updatable";
       let assignmentState = {assignments: {}, included: {}};
       if (operation !== "delete") {
@@ -7111,7 +7594,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       const payload = {operation};
       if (!operations.includes(operation)) errors.push("Choose an enabled write operation.");
       const fields = new Map(this.rootFields().map((field) => [field.name, field]));
-      const contract = this.domain && this.domain.writes || {};
+      const contract = this.writeContract();
       this.writeHeaderSpecs().forEach((spec) => {
         if (spec.required && !String(this.writeState.headers[spec.name] || "").trim()) {
           errors.push(`${spec.name} request header is required.`);
@@ -7264,6 +7747,12 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           errors.push(`${spec.name} must be valid JSON.`);
         }
       });
+      if (this.writeState.retryKey && String(this.writeState.retryKey).trim()) {
+        payload.retry_key = String(this.writeState.retryKey).trim();
+      }
+      if (this.writeState.rowRevision && String(this.writeState.rowRevision).trim() && ["update", "delete"].includes(operation)) {
+        payload.row_revision = String(this.writeState.rowRevision).trim();
+      }
       return {payload, errors};
     }
 
@@ -7320,6 +7809,34 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       const errors = [];
       const action = this.selectedAction();
       if (!action) return {path: this.actionPath, payload: {target: {ids: []}, inputs: {}}, errors: ["Choose an available action."]};
+      if (action.remoteWriteV1) {
+        const inputs = this.actionInputValues(action.inputs, this.actionState.inputs, errors, "");
+        const payload = {};
+        if (action.targetsSpec && Array.isArray(action.targetsSpec.key) && action.targetsSpec.key.length) {
+          const keyField = action.targetsSpec.key[0];
+          const fieldSpec = this.rootFields().find((f) => f.name === keyField);
+          const isInt = fieldSpec && ["integer", "bigint", "int"].includes(fieldSpec.type);
+          const parts = String(this.actionState.targetIds || "").split(/[\s,]+/).map((v) => v.trim()).filter(Boolean);
+          const min = Number(action.targetsSpec.min ?? 1);
+          const max = Number(action.targetsSpec.max ?? 1000);
+          if (parts.length < min) errors.push(`Action target requires at least ${min} ID(s).`);
+          if (parts.length > max) errors.push(`Action target allows at most ${max} ID(s).`);
+          const targets = parts.map((raw) => {
+            if (isInt) {
+              if (!/^-?\d+$/.test(raw)) {
+                errors.push(`Action target contains an invalid integer ID: ${raw}.`);
+                return {[keyField]: raw};
+              }
+              return {[keyField]: Number.parseInt(raw, 10)};
+            }
+            return {[keyField]: raw};
+          });
+          payload.targets = targets;
+        }
+        if (Object.keys(inputs).length) payload.inputs = inputs;
+        const path = this.actionPath.replace("{action}", encodeURIComponent(action.id));
+        return {path, payload, errors};
+      }
       const payload = {
         target: {ids: []},
         inputs: this.actionInputValues(action.inputs, this.actionState.inputs, errors, ""),
@@ -7583,8 +8100,8 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         if (isWrite) Object.entries(this.writeState.headers || {}).forEach(([name, value]) => {
           if (String(value || "").trim()) headers[name] = String(value);
         });
-        const response = await fetch(path, {
-          method: "POST", credentials: "same-origin",
+        const response = await this.transportFetch(path, {
+          method: "POST", credentials: this.credentials,
           headers,
           body: JSON.stringify(model.payload),
         });
@@ -7742,7 +8259,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       if (event.target.closest("[data-sac-copy-request]")) return this.copy(this.root.querySelector("[data-sac-request]").value, event.target);
       if (event.target.closest("[data-sac-copy-response]")) return this.copy(this.root.querySelector("[data-sac-response-json]").textContent, event.target);
       if (event.target.closest("[data-sac-copy-curl]")) return this.copy(this.root.querySelector("[data-sac-curl]").textContent, event.target);
-      if (event.target.closest("[data-sac-copy-domain]")) return this.copy(JSON.stringify(this.domain, null, 2), event.target);
+      if (event.target.closest("[data-sac-copy-domain]")) return this.copy(JSON.stringify(this.contractDocument(), null, 2), event.target);
       if (event.target.closest("[data-sac-copy-openapi]")) return this.copy(JSON.stringify(this.openapi, null, 2), event.target);
     }
 
@@ -7901,7 +8418,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         const oldSuffix = `.${previous.extension}`;
         this.state.responseFilename = this.state.responseFilename.toLowerCase().endsWith(oldSuffix.toLowerCase())
           ? `${this.state.responseFilename.slice(0, -oldSuffix.length)}.${format.extension}`
-          : suggestedDownloadFilename(this.domain && this.domain.name, format.extension);
+          : suggestedDownloadFilename(this.contractName(), format.extension);
         this.renderResponseFileOptions();
         this.updateCurl();
         return;
@@ -8241,10 +8758,10 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
         } else {
         const requestPath = format.id === "json"
           ? this.queryPath : pathWithDownloadFilename(this.queryPath, filenameValidation.value);
-        response = await fetch(requestPath, {
+        response = await this.transportFetch(requestPath, {
           method: "POST",
-          credentials: "same-origin",
-          headers: {"Content-Type": "application/json", Accept: format.mediaType, "X-CSRF-Token": this.csrfToken},
+          credentials: this.credentials,
+          headers: {"Content-Type": "application/json", Accept: format.mediaType, ...(this.csrfToken ? {"X-CSRF-Token": this.csrfToken} : {})},
           body: JSON.stringify(request),
           signal: controller.signal,
         });
@@ -8310,8 +8827,8 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
           return;
         }
         // Decorate once so every aggregate chooser uses the same field objects.
-        const detailFields = new Map(collectFields(this.domain).map(field => [field.path, field]));
-        const joins = this.domain?.joins || {};
+        const detailFields = new Map(this.fields.map(field => [field.path, field]));
+        const joins = this.sourceKind === "description" ? this.descriptionJoins : (this.domain?.joins || {});
         const decorate = (field) => {
           const parts = field.id.split("."), prefix = parts.slice(0, -1).join(".");
           const fallback = detailFields.get(field.id)?.leafLabel || humanize(parts.at(-1));
@@ -9093,9 +9610,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       const cancel = this.root.querySelector("[data-sac-cancel-query]");
       if (cancel) cancel.hidden = false;
       try {
-        const response = await fetch(this.aggregateQueryPath, {
-          method: "POST", credentials: "same-origin",
-          headers: {"Content-Type": "application/json", Accept: "application/json", "X-CSRF-Token": this.csrfToken},
+        const response = await this.transportFetch(this.aggregateQueryPath, {
+          method: "POST", credentials: this.credentials,
+          headers: {"Content-Type": "application/json", Accept: "application/json", ...(this.csrfToken ? {"X-CSRF-Token": this.csrfToken} : {})},
           body: JSON.stringify(request), signal: controller.signal,
         });
         const text = await response.text();
@@ -9156,9 +9673,9 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
       const cancel = this.root.querySelector("[data-sac-cancel-query]");
       if (cancel) cancel.hidden = false;
       try {
-        const response = await fetch(model.path, {
+        const response = await this.transportFetch(model.path, {
           method: "GET",
-          credentials: "same-origin",
+          credentials: this.credentials,
           headers: {Accept: "application/json"},
           signal: controller.signal,
         });
@@ -9466,6 +9983,7 @@ return {ExplorerIntentError,humanizeExplorerLabel,explorerFieldLabel,unsupported
     DATE_SHORTCUTS,
     associationIsMany,
     collectFields,
+    collectFieldsFromDescription,
     aggregateSetChoices,
     aggregateRowHolds,
     usableAggregateFeatures,

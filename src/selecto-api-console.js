@@ -4,7 +4,7 @@
   const MAX_RELATION_DEPTH = 4;
   const TEMPORAL_TYPES = new Set(["date", "datetime", "naive_datetime", "utc_datetime", "epoch_datetime"]);
   const NUMERIC_TYPES = new Set(["integer", "decimal", "float", "number"]);
-  const CURL_AUTH_MODES = new Set(["basic", "cookie", "none"]);
+  const CURL_AUTH_MODES = new Set(["basic", "bearer", "cookie", "none"]);
   const QUERY_RESPONSE_FORMATS = [
     {id: "json", label: "JSON", mediaType: "application/json", extension: "json"},
     {id: "csv", label: "CSV", mediaType: "text/csv", extension: "csv"},
@@ -163,7 +163,7 @@
   function normalizeCurlAuth(value, fallback) {
     const candidate = String(value || fallback || "cookie").trim().toLowerCase();
     if (!CURL_AUTH_MODES.has(candidate)) {
-      throw new Error("The API console cURL authentication mode must be basic, cookie, or none.");
+      throw new Error("The API console cURL authentication mode must be basic, bearer, cookie, or none.");
     }
     return candidate;
   }
@@ -173,6 +173,12 @@
       return {
         args: ["  --basic", "  --user 'YOUR_USERNAME:YOUR_PASSWORD'"],
         help: "Replace the username and password placeholders with your credentials. cURL sends them using HTTP Basic authentication over HTTPS.",
+      };
+    }
+    if (mode === "bearer") {
+      return {
+        args: ["  --header 'Authorization: Bearer YOUR_SIGNET_WARRANT'"],
+        help: "Replace YOUR_SIGNET_WARRANT with a short-lived Signet warrant or bearer token. Never store warrants in scripts or URLs.",
       };
     }
     if (mode === "none") {
@@ -358,6 +364,11 @@
       }
     };
     const domainPath = route("getDomain", `${normalizedBase}/domain`);
+    const describeRoute = routes.find((item) => item
+      && item.operation_id === "describeDomain"
+      && String(item.method || "GET").toUpperCase() === "GET"
+      && String(item.path || "").startsWith("/"));
+    const describePath = describeRoute ? route("describeDomain", normalizedBase) : "";
     const openapiPath = route("getOpenApi", `${normalizedBase}/openapi.json`);
     const queryPath = route("queryDomain", `${normalizedBase}/query`);
     const writePath = route("writeDomain", `${normalizedBase}/write`);
@@ -382,18 +393,61 @@
         // Keep the same-origin fallback.
       }
     }
-    const [domain, openapi] = await Promise.all([fetchJSON(domainPath), fetchJSON(openapiPath)]);
-    const advertisedAccess = manifest && manifest.access && typeof manifest.access === "object"
-      ? manifest.access : {};
-    const access = {
-      read: advertisedAccess.read !== false,
-      write: advertisedAccess.write !== false,
-      action: advertisedAccess.action !== false,
-      importer: advertisedAccess.importer === true,
-    };
+    const previewRoute = routes.find((item) => item && item.operation_id === "previewAction");
+    let previewActionPath = "";
+    if (previewRoute && typeof previewRoute.path === "string" && previewRoute.path.endsWith("/actions/{action}/preview")) {
+      const prefix = previewRoute.path.slice(0, -"/{action}/preview".length);
+      try {
+        normalizeAPIBase(prefix);
+        previewActionPath = previewRoute.path;
+      } catch (_error) {
+        previewActionPath = "";
+      }
+    }
+    const lookupRoute = routes.find((item) => item
+      && item.operation_id === "lookupDomain"
+      && String(item.method || "POST").toUpperCase() === "POST"
+      && String(item.path || "").startsWith("/"));
+    const lookupPath = lookupRoute ? route("lookupDomain", "") : "";
+    let domain = null;
+    let description = null;
+    let sourceKind = "domain";
+    let openapi;
+    if (describePath) {
+      const [rawDescription, openapiDoc] = await Promise.all([fetchJSON(describePath), fetchJSON(openapiPath)]);
+      description = global.SelectoCanonicalClient
+        ? global.SelectoCanonicalClient.assertDescription(rawDescription, manifest?.domain?.fingerprint)
+        : (rawDescription && rawDescription.ok === true && isPlainObject(rawDescription.data) ? rawDescription.data : rawDescription);
+      openapi = openapiDoc;
+      sourceKind = "description";
+    } else {
+      const [domainDoc, openapiDoc] = await Promise.all([fetchJSON(domainPath), fetchJSON(openapiPath)]);
+      domain = domainDoc;
+      openapi = openapiDoc;
+    }
+    let access;
+    if (sourceKind === "description") {
+      // Caller-scoped descriptions govern capabilities strictly: read-only warrants
+      // omit writes and actions, so those surfaces stay disabled.
+      access = {
+        read: true,
+        write: Boolean(description.writes && typeof description.writes === "object" && Object.keys(description.writes).length > 0),
+        action: Array.isArray(description.actions) && description.actions.length > 0,
+        importer: false,
+      };
+    } else {
+      const advertisedAccess = manifest && manifest.access && typeof manifest.access === "object"
+        ? manifest.access : {};
+      access = {
+        read: advertisedAccess.read !== false,
+        write: advertisedAccess.write !== false,
+        action: advertisedAccess.action !== false,
+        importer: advertisedAccess.importer === true,
+      };
+    }
     const queryResponseFormats = discoverQueryResponseFormats(openapi, queryPath);
     const resourceDateFormats = discoverResourceDateFormats(openapi, resourcePath);
-    return {base: normalizedBase, manifest, domain, openapi, queryPath, resourcePath, writePath, actionPath, access, queryResponseFormats, resourceDateFormats};
+    return {base: normalizedBase, manifest, domain, description, describePath, sourceKind, openapi, queryPath, resourcePath, writePath, lookupPath, actionPath, previewActionPath, access, queryResponseFormats, resourceDateFormats};
   }
 
   function humanize(value) {
@@ -543,6 +597,134 @@
       withheld.has(parts.slice(0, index + 1).join(".")))).sort(compareSemanticFields);
   }
 
+  function descriptionAssociationMaps(description) {
+    const joins = {};
+    const manyPaths = new Set();
+    (Array.isArray(description?.associations) ? description.associations : []).forEach((assoc) => {
+      if (!assoc || typeof assoc.path !== "string" || !assoc.path) return;
+      joins[assoc.path] = {name: assoc.label || humanize(assoc.path), cardinality: assoc.cardinality};
+      if (assoc.cardinality === "many") manyPaths.add(assoc.path);
+    });
+    return {joins, manyPaths};
+  }
+
+  function collectFieldsFromDescription(description) {
+    const {joins} = descriptionAssociationMaps(description);
+    const output = [];
+    (Array.isArray(description?.fields) ? description.fields : []).forEach((field) => {
+      if (!field || typeof field.path !== "string" || !field.path) return;
+      const segments = field.path.split(".");
+      const name = segments.at(-1);
+      const prefix = segments.slice(0, -1).join(".");
+      const rawLabel = typeof field.label === "string" && field.label.trim() ? field.label.trim() : "";
+      const leafLabel = rawLabel && rawLabel !== field.path ? rawLabel : humanize(name);
+      const choices = Array.isArray(field.choices)
+        ? field.choices.map((choice) => ({value: String(choice.value), label: String(choice.label ?? choice.value)}))
+        : null;
+      output.push({
+        path: field.path,
+        name,
+        label: prefix ? `${relationshipLabel(prefix, joins)}: ${leafLabel}` : leafLabel,
+        ...fieldSection(field.path, leafLabel, joins),
+        type: String(field.type || "string").toLowerCase(),
+        selectable: field.select !== false,
+        filterable: Array.isArray(field.filter) && field.filter.length > 0,
+        sortable: Boolean(field.sort),
+        advertisedOperators: Array.isArray(field.filter) ? field.filter.slice() : null,
+        pickerHidden: false,
+        ...(choices ? {filterChoices: choices} : {}),
+      });
+    });
+    return output.sort(compareSemanticFields);
+  }
+
+  function descriptionWriteContract(description) {
+    const rawWrites = description && isPlainObject(description.writes) ? description.writes : null;
+    if (!rawWrites) return {operations: {}, fields: {}};
+    const operations = {};
+    const fields = {};
+    const ensureField = (name) => (fields[name] || (fields[name] = {insertable: false, updatable: false, required: false, requiredFor: new Set()}));
+    ["insert", "update", "upsert", "delete"].forEach((op) => {
+      const spec = rawWrites[op];
+      if (!spec || typeof spec !== "object") return;
+      operations[op] = {
+        enabled: true,
+        bulk: Boolean(spec.bulk),
+        returning: Array.isArray(spec.returning) ? spec.returning.slice() : [],
+        conflict_targets: Array.isArray(spec.conflict_targets) ? spec.conflict_targets : [],
+        row_revision: spec.row_revision || null,
+      };
+      const isInsert = op === "insert" || op === "upsert";
+      (Array.isArray(spec.fields) ? spec.fields : []).forEach((name) => {
+        if (typeof name !== "string" || !name) return;
+        const entry = ensureField(name);
+        if (isInsert) entry.insertable = true;
+        else if (op === "update") entry.updatable = true;
+      });
+      (Array.isArray(spec.required) ? spec.required : []).forEach((name) => {
+        if (typeof name !== "string" || !name) return;
+        const entry = ensureField(name);
+        if (isInsert) entry.insertable = true;
+        entry.required = true;
+        entry.requiredFor.add(op);
+      });
+    });
+    return {operations, fields};
+  }
+
+  function descriptionActionsCatalog(description) {
+    if (!Array.isArray(description?.actions)) return [];
+    return description.actions.filter((action) => action && typeof action.name === "string" && action.name).map((action) => ({
+      id: action.name,
+      label: action.label || humanize(action.name),
+      does: action.does || "update",
+      remoteWriteV1: true,
+      targetsSpec: isPlainObject(action.targets) ? action.targets : null,
+      returning: Array.isArray(action.returning) ? action.returning.slice() : [],
+      confirmation: isPlainObject(action.confirmation) ? action.confirmation : null,
+      inputs: (Array.isArray(action.inputs) ? action.inputs : []).map((input) => ({
+        id: input.name,
+        label: input.label || humanize(input.name),
+        type: Array.isArray(input.choices) && input.choices.length ? "select"
+          : (NUMERIC_TYPES.has(String(input.type || "").toLowerCase()) ? "number" : "text"),
+        value_type: String(input.type || "string").toLowerCase(),
+        required: Boolean(input.required),
+        default: input.default,
+        lookup: input.lookup || null,
+        ...(Array.isArray(input.choices) ? {options: input.choices.map((c) => ({value: String(c.value), label: String(c.label ?? c.value)}))} : {}),
+      })),
+    }));
+  }
+
+  function collectFilterFieldsFromDescription(fields) {
+    return fields.filter((field) => field.filterable !== false).sort(compareSemanticFields);
+  }
+
+  function descriptionQueryLibrary(description) {
+    const mapByName = (list) => {
+      const result = {};
+      (Array.isArray(list) ? list : []).forEach((entry) => {
+        if (!entry || typeof entry.name !== "string" || !entry.name) return;
+        const params = {};
+        (Array.isArray(entry.parameters) ? entry.parameters : []).forEach((param) => {
+          if (param && typeof param.name === "string" && param.name) params[param.name] = param;
+        });
+        result[entry.name] = {
+          label: entry.label || humanize(entry.name),
+          description: entry.description || "",
+          ...(Array.isArray(entry.parameters) ? {parameters: params} : {}),
+        };
+      });
+      return result;
+    };
+    return {
+      projections: mapByName(description?.projections),
+      views: mapByName(description?.views),
+      segments: mapByName(description?.segments),
+      orderings: mapByName(description?.orderings),
+    };
+  }
+
   function collectFilterFields(domain, fields) {
     const components = explorerComponents(domain);
     const hidden = Array.isArray(components.filter_picker_hidden_paths)
@@ -577,6 +759,9 @@
   // Choice filters offer the choice operators their field type accepts (not_in wherever in
   // is): a boolean Yes/No choice gets equals and does not equal, never one of.
   function operatorsForField(field, advertised = []) {
+    if (Array.isArray(field?.advertisedOperators)) {
+      return field.advertisedOperators.slice();
+    }
     if (!Array.isArray(field && field.filterChoices)) return operatorsForType(field.type, advertised);
     const accepted = new Set(operatorsForType(field.type, advertised));
     return ["eq", ...(accepted.has("on") ? ["on"] : []), "ne", "in", "not_in", "is_null", "not_null"].filter((op) =>
@@ -639,8 +824,9 @@
   }
 
   function writeFieldRequired(rule, operation) {
-    return ["insert", "upsert"].includes(String(operation || "").toLowerCase())
-      && Boolean(rule && rule.required);
+    const op = String(operation || "").toLowerCase();
+    if (rule && rule.requiredFor instanceof Set) return rule.requiredFor.has(op);
+    return ["insert", "upsert"].includes(op) && Boolean(rule && rule.required);
   }
 
   function writeRequiredValueMissing(included, value) {
@@ -883,15 +1069,42 @@
 
   class APIConsole {
     constructor(root, options = {}) {
+      const trustedConfig = Object.assign(
+        {},
+        isPlainObject(global.SELECTO_API_CONSOLE_CONFIG) ? global.SELECTO_API_CONSOLE_CONFIG : {},
+        isPlainObject(options) ? options : {},
+      );
       this.root = root;
-      this.asOfNow = options.now || (() => new Date());
+      this.asOfNow = trustedConfig.now || (() => new Date());
       this.asOfPickerModes = {};
-      this.base = root.dataset.apiBase || standaloneOption("api");
-      this.title = root.dataset.title || standaloneOption("title") || "API Console";
-      this.curlAuth = normalizeCurlAuth(root.dataset.curlAuth, standaloneOption("curl_auth"));
+      this.origin = trustedConfig.origin !== undefined ? String(trustedConfig.origin) : undefined;
+      this.bearerToken = trustedConfig.bearerToken;
+      this.credentials = trustedConfig.credentials || (this.origin !== undefined || this.bearerToken !== undefined ? "omit" : "same-origin");
+      this.customFetch = trustedConfig.fetch;
+      const usesTrustedAuth = this.origin !== undefined || this.bearerToken !== undefined;
+      // Never accept ?api= from URL query parameters when a bearer token or cross-origin
+      // target is configured, preventing query-string token redirection.
+      this.base = usesTrustedAuth
+        ? (trustedConfig.apiBase || root.dataset.apiBase || "/api/v1/selecto")
+        : (trustedConfig.apiBase || root.dataset.apiBase || standaloneOption("api"));
+      this.title = trustedConfig.title || root.dataset.title || standaloneOption("title") || "API Console";
+      this.curlAuth = normalizeCurlAuth(
+        trustedConfig.curlAuth || root.dataset.curlAuth,
+        usesTrustedAuth ? "bearer" : standaloneOption("curl_auth"),
+      );
       this.csrfToken = String(root.dataset.csrfToken || "");
       this.links = parseHeaderLinks(root.dataset.links);
       this.domain = null;
+      this.description = null;
+      this.describePath = "";
+      this.sourceKind = "domain";
+      this.descriptionJoins = {};
+      this.descriptionManyAssociations = new Set();
+      this.descriptionLibrary = {projections: {}, views: {}, segments: {}, orderings: {}};
+      this.descriptionWrites = {operations: {}, fields: {}};
+      this.descriptionActions = [];
+      this.lookupPath = "";
+      this.previewActionPath = "";
       this.manifest = null;
       this.openapi = null;
       this.periodPrecisions = new WeakMap();
@@ -960,27 +1173,57 @@
         this.base = discovery.base;
         this.manifest = discovery.manifest;
         this.domain = discovery.domain;
+        this.description = discovery.description || null;
+        this.describePath = discovery.describePath || "";
+        this.sourceKind = discovery.sourceKind || "domain";
+        if (this.sourceKind === "description") {
+          const maps = descriptionAssociationMaps(this.description);
+          this.descriptionJoins = maps.joins;
+          this.descriptionManyAssociations = maps.manyPaths;
+          this.descriptionLibrary = descriptionQueryLibrary(this.description);
+          this.descriptionWrites = descriptionWriteContract(this.description);
+          this.descriptionActions = descriptionActionsCatalog(this.description);
+        } else {
+          this.descriptionJoins = {};
+          this.descriptionManyAssociations = new Set();
+          this.descriptionLibrary = {projections: {}, views: {}, segments: {}, orderings: {}};
+          this.descriptionWrites = {operations: {}, fields: {}};
+          this.descriptionActions = [];
+        }
         this.openapi = discovery.openapi;
         this.queryPath = discovery.queryPath;
         this.resourcePath = discovery.resourcePath;
         this.writePath = discovery.writePath;
+        this.lookupPath = discovery.lookupPath || "";
         this.actionPath = discovery.actionPath;
+        this.previewActionPath = discovery.previewActionPath || "";
         this.access = discovery.access;
         this.queryResponseFormats = discovery.queryResponseFormats;
         this.remoteMode = Array.isArray(this.manifest.profiles) && this.manifest.profiles.includes("remote_query.v1");
+        const sharedTransport = {
+          ...(this.customFetch ? {fetch: this.customFetch} : {}),
+          ...(this.origin !== undefined ? {origin: this.origin} : {}),
+          ...(this.credentials !== "same-origin" ? {credentials: this.credentials} : {}),
+          ...(this.bearerToken !== undefined ? {bearerToken: this.bearerToken} : {}),
+        };
         if (this.remoteMode) {
           global.SelectoCanonicalClient.assertManifest(this.manifest);
-          global.SelectoCanonicalClient.assertDomain(this.domain, this.manifest.domain.fingerprint);
+          if (this.sourceKind === "description") {
+            global.SelectoCanonicalClient.assertDescription(this.description, this.manifest.domain.fingerprint);
+          } else {
+            global.SelectoCanonicalClient.assertDomain(this.domain, this.manifest.domain.fingerprint);
+          }
           const catalogRoute = this.manifest.routes.find((route) => route.operation_id === "getDomainCatalog" && route.method === "GET");
           this.canonicalClient = global.SelectoCanonicalClient.createCanonicalClient({
             baseUrl: this.base,
             ...(catalogRoute ? {catalogPath: catalogRoute.path} : {}),
-            headers: () => ({"X-CSRF-Token": this.csrfToken}),
+            ...sharedTransport,
+            headers: () => (this.csrfToken ? {"X-CSRF-Token": this.csrfToken} : {}),
           });
           const metadataRoute = this.manifest.routes.find((route) => route.operation_id === "getExplorerMetadata" && route.method === "GET");
           if (metadataRoute) {
             this.explorerMetadata = global.SelectoExplorerClient.assertExplorerMetadata(
-              await this.canonicalClient.metadata(metadataRoute.path), this.manifest, undefined, this.domain,
+              await this.canonicalClient.metadata(metadataRoute.path), this.manifest, undefined, this.domain || undefined,
             );
             if (catalogRoute) {
               const catalog = await this.canonicalClient.catalog();
@@ -996,7 +1239,7 @@
         if (this.remoteMode) {
           const catalogRoute = this.manifest.routes.find((route) => route.operation_id === "getDomainCatalog" && route.method === "GET");
           this.explorerClient = global.SelectoExplorerClient.createExplorerClient({baseUrl:this.base,
-            ...(catalogRoute ? {catalogPath:catalogRoute.path} : {}),headers:() => ({"X-CSRF-Token":this.csrfToken})});
+            ...(catalogRoute ? {catalogPath:catalogRoute.path} : {}),...sharedTransport,headers:() => (this.csrfToken ? {"X-CSRF-Token":this.csrfToken} : {})});
           if (this.explorerMetadata && this.manifest.profiles.includes("remote_query.v2")) this.rootPredicateContext = await this.explorerClient.getRootPredicateContext(this.explorerMetadata.domain.id);
           if (this.manifest.routes.some(route => route.operation_id === "getNestedDetailFeatures" && route.method === "GET")) {
             try {
@@ -1006,16 +1249,20 @@
             } catch (error) { this.nestedAvailabilityError = error.message; this.nestedAvailabilityRefusal = this.nestedDiscoveryFailure(error); }
           }
         }
+        this.fields = this.sourceKind === "description"
+          ? collectFieldsFromDescription(this.description)
+          : collectFields(discovery.domain);
+        this.fieldMap = new Map(this.fields.map((field) => [field.path, field]));
+        this.filterFields = this.sourceKind === "description"
+          ? collectFilterFieldsFromDescription(this.fields)
+          : collectFilterFields(discovery.domain, this.fields);
+        this.filterFieldMap = new Map(this.filterFields.map((field) => [field.path, field]));
         await this.discoverAggregates();
         this.resourceDateFormats = discovery.resourceDateFormats || {values: [], defaultValue: ""};
         this.state.responseFormat = this.queryResponseFormats[0].id;
         this.state.responseFilename = suggestedDownloadFilename(
-          this.domain.name, this.responseFormat(this.state.responseFormat).extension,
+          this.contractName(), this.responseFormat(this.state.responseFormat).extension,
         );
-        this.fields = collectFields(discovery.domain);
-        this.fieldMap = new Map(this.fields.map((field) => [field.path, field]));
-        this.filterFields = collectFilterFields(discovery.domain, this.fields);
-        this.filterFieldMap = new Map(this.filterFields.map((field) => [field.path, field]));
         this.seedState();
         const initialRequestRaw = new URLSearchParams(String(global.location.hash || "").replace(/^#/, "")).get("request");
         let initialRequest = null;
@@ -1076,13 +1323,54 @@
       }
     }
 
+    contractName() {
+      if (this.sourceKind === "description") return (this.description && (this.description.label || this.description.name)) || "Domain";
+      return (this.domain && this.domain.name) || "Domain";
+    }
+
+    contractDocument() {
+      return this.sourceKind === "description" ? this.description : this.domain;
+    }
+
+    contractQueryLibrary() {
+      return this.sourceKind === "description" ? this.descriptionLibrary : ((this.domain && this.domain.query_library) || {});
+    }
+
+    fieldTraversesManyPath(path) {
+      if (this.sourceKind === "description") {
+        const segments = String(path || "").split(".");
+        let prefix = "";
+        for (let i = 0; i < segments.length - 1; i++) {
+          prefix = prefix ? `${prefix}.${segments[i]}` : segments[i];
+          if (this.descriptionManyAssociations.has(prefix)) return true;
+        }
+        return false;
+      }
+      return fieldTraversesMany(this.domain, path);
+    }
+
+    transportFetch(url, init) {
+      const baseFetch = this.customFetch || global.fetch;
+      if (this.origin !== undefined || this.bearerToken !== undefined || this.credentials !== "same-origin") {
+        if (global.SelectoCanonicalClient && typeof global.SelectoCanonicalClient.authenticatedFetch === "function") {
+          return global.SelectoCanonicalClient.authenticatedFetch({
+            fetch: baseFetch,
+            origin: this.origin,
+            credentials: this.credentials,
+            bearerToken: this.bearerToken,
+          }, this.origin)(url, init);
+        }
+      }
+      return baseFetch(url, init);
+    }
+
     async fetchJSON(url, options) {
-      const request = Object.assign({credentials: "same-origin"}, options || {});
+      const request = Object.assign({credentials: this.credentials}, options || {});
       request.headers = Object.assign({}, options && options.headers || {});
-      if (String(request.method || "GET").toUpperCase() !== "GET") {
+      if (String(request.method || "GET").toUpperCase() !== "GET" && this.csrfToken) {
         request.headers["X-CSRF-Token"] = this.csrfToken;
       }
-      const response = await fetch(url, request);
+      const response = await this.transportFetch(url, request);
       const refreshedCSRF = response.headers.get("X-CSRF-Token");
       if (refreshedCSRF) this.csrfToken = refreshedCSRF;
       const text = await response.text();
@@ -1103,15 +1391,15 @@
     }
 
     seedState() {
-      const defaults = Array.isArray(this.domain.default_selected) ? this.domain.default_selected : [];
+      const defaults = Array.isArray(this.domain?.default_selected) ? this.domain.default_selected : [];
       const publicDefaults = defaults.filter((field) => this.fieldMap.has(field));
       if (publicDefaults.length) {
         this.state.selectedFields = publicDefaults.slice(0, 12)
           .map((path) => this.newSelectedField(path));
         return;
       }
-      const primaryKey = this.domain.source && this.domain.source.primary_key;
-      const rootFields = this.fields.filter((field) => field.relation === "Root");
+      const primaryKey = this.domain?.source?.primary_key;
+      const rootFields = this.fields.filter((field) => field.relation === "Root" && field.selectable !== false);
       const initial = [];
       if (primaryKey && this.fieldMap.has(primaryKey)) initial.push(primaryKey);
       rootFields.forEach((field) => {
@@ -1143,7 +1431,7 @@
         this.state.selectedFields = saved
           ? saved.selectedFields.map((selection) => ({...selection}))
           : this.state.selectedFields
-              .filter((selection) => !fieldTraversesMany(this.domain, selection.field))
+              .filter((selection) => !this.fieldTraversesManyPath(selection.field))
               .map((selection) => ({...selection, alias: "", format: ""}));
         this.state.subtables = [];
         this.state.configuredField = "";
@@ -1396,13 +1684,13 @@
 
       this.refs = {};
       this.root.querySelectorAll("[data-sac-title]").forEach((node) => (node.textContent = this.title));
-      this.root.querySelector("[data-sac-domain-name]").textContent = this.domain.name || "Domain";
+      this.root.querySelector("[data-sac-domain-name]").textContent = this.contractName();
       this.root.querySelector("[data-sac-base]").textContent = this.base;
       this.root.querySelector("[data-sac-query-path]").textContent = this.queryPath;
       // The method choice appears only when the API offers resource GET.
       this.root.querySelector("[data-sac-query-method-group]").hidden = !this.resourcePath;
       this.root.querySelector("[data-sac-write-path]").textContent = this.writePath;
-      this.root.querySelector("[data-sac-domain-link]").href = `${this.base}/domain`;
+      this.root.querySelector("[data-sac-domain-link]").href = this.sourceKind === "description" ? this.describePath : `${this.base}/domain`;
       this.root.querySelector("[data-sac-openapi-link]").href = `${this.base}/openapi.json`;
       const importerLink = this.root.querySelector("[data-sac-importer-link]");
       importerLink.href = `${this.base}/import`;
@@ -1421,7 +1709,7 @@
         const tab = this.root.querySelector(`[data-sac-main-tab="${name}"]`);
         if (tab) tab.hidden = !allowed;
       }
-      this.root.querySelector("[data-sac-domain-json]").textContent = JSON.stringify(this.domain, null, 2);
+      this.root.querySelector("[data-sac-domain-json]").textContent = JSON.stringify(this.contractDocument(), null, 2);
       this.root.querySelector("[data-sac-openapi-json]").textContent = JSON.stringify(this.openapi, null, 2);
       this.root.querySelector("[data-sac-curl-auth-help]").textContent = curlAuthConfiguration(this.curlAuth).help;
       this.root.querySelector("[data-sac-write-curl-auth-help]").textContent = curlAuthConfiguration(this.curlAuth).help;
@@ -1458,7 +1746,7 @@
     }
 
     populateLibraryControls() {
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const definitions = (kind) => Object.entries(library[kind] || {}).map(([id, spec]) => ({
         value: id,
         label: (spec && spec.label) || humanize(id),
@@ -1469,7 +1757,7 @@
     }
 
     segmentOptions() {
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const segments = library.segments || {};
       const inherited = this.state.mode === "view"
         ? (((library.views || {})[this.state.view] || {}).segments || []) : [];
@@ -1482,7 +1770,7 @@
     }
 
     segmentGroups() {
-      const groups = (this.domain.query_library || {}).segment_picker_groups || {};
+      const groups = this.contractQueryLibrary().segment_picker_groups || {};
       return Object.entries(groups).map(([id, spec]) => ({
         id,
         label: spec.label,
@@ -1507,7 +1795,7 @@
     }
 
     effectiveSegmentIds(state = this.state) {
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       let ids = state.segments.slice();
       if (state.mode === "view") ids.push(...(((library.views || {})[state.view] || {}).segments || []));
       for (const group of this.segmentGroups()) {
@@ -1540,7 +1828,7 @@
     renderSegments(options) {
       const container = this.root.querySelector("[data-sac-segments]");
       container.replaceChildren();
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const inherited = this.state.mode === "view"
         ? (((library.views || {})[this.state.view] || {}).segments || []) : [];
       options.forEach((option) => {
@@ -1562,7 +1850,7 @@
     renderSegmentGroups() {
       const container = this.root.querySelector("[data-sac-segment-groups]");
       container.replaceChildren();
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const viewSegments = this.state.mode === "view"
         ? (((library.views || {})[this.state.view] || {}).segments || []) : [];
       for (const group of this.segmentGroups()) {
@@ -1597,7 +1885,51 @@
       }
     }
 
+    writeContract() {
+      return this.sourceKind === "description" ? this.descriptionWrites : ((this.domain && this.domain.writes) || {});
+    }
+
+    async lookupField(forSpec, search = "", options = {}) {
+      if (!this.lookupPath || (!this.access.write && !this.access.action)) {
+        throw new Error("Lookups require write or action permission on this domain.");
+      }
+      if (!this.canonicalClient) {
+        throw new Error("Canonical client is not initialized.");
+      }
+      return this.canonicalClient.lookup(this.manifest, {
+        for: forSpec,
+        ...(search ? {search} : {}),
+        ...(options.keys ? {keys: options.keys} : {}),
+        ...(options.with ? {with: options.with} : {}),
+        ...(options.limit !== undefined ? {limit: options.limit} : {}),
+      }, options);
+    }
+
+    async previewSelectedAction(options = {}) {
+      const model = this.buildActionRequest();
+      if (model.errors.length) throw new Error(model.errors.join(" "));
+      const action = this.selectedAction();
+      if (!action || !this.previewActionPath || !this.canonicalClient) {
+        throw new Error("Action preview is not available on this host.");
+      }
+      return this.canonicalClient.previewAction(this.manifest, action.id, model.payload, options);
+    }
+
     rootFields() {
+      if (this.sourceKind === "description") {
+        return (Array.isArray(this.description?.fields) ? this.description.fields : [])
+          .filter((field) => field && typeof field.path === "string" && !field.path.includes("."))
+          .map((field) => ({
+            name: field.path,
+            label: (field.label && field.label !== field.path) ? field.label : humanize(field.path),
+            type: String(field.type || "string").toLowerCase(),
+            column: {
+              type: field.type,
+              ...(Array.isArray(field.choices) ? {options: field.choices} : {}),
+              ...(field.lookup ? {lookup: field.lookup} : {}),
+            },
+          }));
+      }
       const source = this.domain && this.domain.source || {};
       const columns = source.columns || {};
       const names = Array.isArray(source.fields) ? source.fields : Object.keys(columns);
@@ -1640,7 +1972,7 @@
     }
 
     writeOperations() {
-      const operations = this.domain && this.domain.writes && this.domain.writes.operations || {};
+      const operations = this.writeContract().operations || {};
       return ["insert", "update", "upsert", "delete"].filter((name) => {
         const spec = operations[name];
         return spec && spec.enabled;
@@ -1660,7 +1992,7 @@
     // Required root fields that host properties can be given instead of
     // (orig_id, origin_key or origin): field name to those properties.
     writeAlternatives(operation = this.writeState.operation) {
-      const fieldContract = this.domain && this.domain.writes && this.domain.writes.fields || {};
+      const fieldContract = this.writeContract().fields || {};
       const alternatives = new Map();
       this.writeExtensions(operation).forEach((spec) => spec.replaces.forEach((name) => {
         if (!writeFieldRequired(fieldContract[name], operation)) return;
@@ -1715,6 +2047,7 @@
     }
 
     actionCatalog() {
+      if (this.sourceKind === "description") return this.descriptionActions;
       const operation = this.openapi && this.openapi.paths && this.openapi.paths[this.actionPath]
         && this.openapi.paths[this.actionPath].post;
       const advertised = operation && operation["x-selecto-actions"];
@@ -1835,7 +2168,7 @@
         container.append(headers);
       }
 
-      const contract = this.domain.writes || {};
+      const contract = this.writeContract();
       const fieldContract = contract.fields || {};
       const writable = this.writeFieldsForOperation(
         this.rootFields(), fieldContract, this.writeState.operation,
@@ -2413,7 +2746,8 @@
       if (this.queryProfile === "aggregate") return this.renderAvailableFields("group", this.aggregateGroupFields());
       this.renderAvailableFields("field", this.fields.filter((field) =>
         !field.pickerHidden
-          && (this.state.queryMethod !== "get" || !fieldTraversesMany(this.domain, field.path))
+          && field.selectable !== false
+          && (this.state.queryMethod !== "get" || !this.fieldTraversesManyPath(field.path))
       ));
     }
 
@@ -2430,7 +2764,7 @@
         this.availableGroupOpen[kind].set(group.dataset.sacAvailableGroup, group.open);
       });
       container.replaceChildren();
-      const ordered = fieldGroups(fields, this.domain.name || "Main record");
+      const ordered = fieldGroups(fields, this.contractName() || "Main record");
       let shown = 0;
       ordered.forEach(([key, group]) => {
         const headingMatches = query && `${group.label} ${key}`.toLowerCase().includes(query);
@@ -2479,7 +2813,7 @@
 
     renderViewHelp() {
       const help = this.root.querySelector("[data-sac-view-help]");
-      const view = ((this.domain.query_library || {}).views || {})[this.state.view];
+      const view = (this.contractQueryLibrary().views || {})[this.state.view];
       if (!view) {
         help.textContent = "A view supplies its projection, segments, and default ordering.";
         return;
@@ -2492,7 +2826,7 @@
     }
 
     activeParameterSpecs() {
-      const library = this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       return segmentParameterSpecs(library, this.effectiveSegmentIds());
     }
 
@@ -2731,7 +3065,7 @@
         field.dataset.sacOrderField = ""; field.setAttribute("aria-label", "Sort field");
         field.disabled = named;
         if (this.queryProfile === "aggregate") {
-          fieldGroups(fields, this.domain.name || "Main record").forEach(([, group]) => {
+          fieldGroups(fields, this.contractName() || "Main record").forEach(([, group]) => {
             const options = element("optgroup", ""); options.label = group.label;
             group.fields.forEach(item => options.append(new Option(`${item.leafLabel || item.label} — ${item.path}`, item.path, false, item.path === order.field)));
             field.append(options);
@@ -3089,7 +3423,7 @@
         const field = String(selection.field || "");
         if (!field || baseline.has(field) || seen.has(field)) return;
         seen.add(field);
-        if (fieldTraversesMany(this.domain, field)) {
+        if (this.fieldTraversesManyPath(field)) {
           errors.push(`${field} crosses a to-many relationship; use POST query.`);
           return;
         }
@@ -3130,7 +3464,7 @@
         throw new Error("The chooser cannot use ordering and order_by together.");
       }
 
-      const library = this.domain && this.domain.query_library || {};
+      const library = this.contractQueryLibrary();
       const draft = {
         mode: sources[0], selectedFields: [], configuredField: "",
         projection: "", view: "", segments: [], segmentChoices: {}, parameters: {}, filters: [],
@@ -4298,7 +4632,7 @@
 
       const operation = payload.operation;
       const fields = new Map(this.rootFields().map((field) => [field.name, field]));
-      const contract = this.domain && this.domain.writes || {};
+      const contract = this.writeContract();
       const permission = ["insert", "upsert"].includes(operation) ? "insertable" : "updatable";
       let assignmentState = {assignments: {}, included: {}};
       if (operation !== "delete") {
@@ -4429,7 +4763,7 @@
       const payload = {operation};
       if (!operations.includes(operation)) errors.push("Choose an enabled write operation.");
       const fields = new Map(this.rootFields().map((field) => [field.name, field]));
-      const contract = this.domain && this.domain.writes || {};
+      const contract = this.writeContract();
       this.writeHeaderSpecs().forEach((spec) => {
         if (spec.required && !String(this.writeState.headers[spec.name] || "").trim()) {
           errors.push(`${spec.name} request header is required.`);
@@ -4582,6 +4916,12 @@
           errors.push(`${spec.name} must be valid JSON.`);
         }
       });
+      if (this.writeState.retryKey && String(this.writeState.retryKey).trim()) {
+        payload.retry_key = String(this.writeState.retryKey).trim();
+      }
+      if (this.writeState.rowRevision && String(this.writeState.rowRevision).trim() && ["update", "delete"].includes(operation)) {
+        payload.row_revision = String(this.writeState.rowRevision).trim();
+      }
       return {payload, errors};
     }
 
@@ -4638,6 +4978,34 @@
       const errors = [];
       const action = this.selectedAction();
       if (!action) return {path: this.actionPath, payload: {target: {ids: []}, inputs: {}}, errors: ["Choose an available action."]};
+      if (action.remoteWriteV1) {
+        const inputs = this.actionInputValues(action.inputs, this.actionState.inputs, errors, "");
+        const payload = {};
+        if (action.targetsSpec && Array.isArray(action.targetsSpec.key) && action.targetsSpec.key.length) {
+          const keyField = action.targetsSpec.key[0];
+          const fieldSpec = this.rootFields().find((f) => f.name === keyField);
+          const isInt = fieldSpec && ["integer", "bigint", "int"].includes(fieldSpec.type);
+          const parts = String(this.actionState.targetIds || "").split(/[\s,]+/).map((v) => v.trim()).filter(Boolean);
+          const min = Number(action.targetsSpec.min ?? 1);
+          const max = Number(action.targetsSpec.max ?? 1000);
+          if (parts.length < min) errors.push(`Action target requires at least ${min} ID(s).`);
+          if (parts.length > max) errors.push(`Action target allows at most ${max} ID(s).`);
+          const targets = parts.map((raw) => {
+            if (isInt) {
+              if (!/^-?\d+$/.test(raw)) {
+                errors.push(`Action target contains an invalid integer ID: ${raw}.`);
+                return {[keyField]: raw};
+              }
+              return {[keyField]: Number.parseInt(raw, 10)};
+            }
+            return {[keyField]: raw};
+          });
+          payload.targets = targets;
+        }
+        if (Object.keys(inputs).length) payload.inputs = inputs;
+        const path = this.actionPath.replace("{action}", encodeURIComponent(action.id));
+        return {path, payload, errors};
+      }
       const payload = {
         target: {ids: []},
         inputs: this.actionInputValues(action.inputs, this.actionState.inputs, errors, ""),
@@ -4901,8 +5269,8 @@
         if (isWrite) Object.entries(this.writeState.headers || {}).forEach(([name, value]) => {
           if (String(value || "").trim()) headers[name] = String(value);
         });
-        const response = await fetch(path, {
-          method: "POST", credentials: "same-origin",
+        const response = await this.transportFetch(path, {
+          method: "POST", credentials: this.credentials,
           headers,
           body: JSON.stringify(model.payload),
         });
@@ -5060,7 +5428,7 @@
       if (event.target.closest("[data-sac-copy-request]")) return this.copy(this.root.querySelector("[data-sac-request]").value, event.target);
       if (event.target.closest("[data-sac-copy-response]")) return this.copy(this.root.querySelector("[data-sac-response-json]").textContent, event.target);
       if (event.target.closest("[data-sac-copy-curl]")) return this.copy(this.root.querySelector("[data-sac-curl]").textContent, event.target);
-      if (event.target.closest("[data-sac-copy-domain]")) return this.copy(JSON.stringify(this.domain, null, 2), event.target);
+      if (event.target.closest("[data-sac-copy-domain]")) return this.copy(JSON.stringify(this.contractDocument(), null, 2), event.target);
       if (event.target.closest("[data-sac-copy-openapi]")) return this.copy(JSON.stringify(this.openapi, null, 2), event.target);
     }
 
@@ -5219,7 +5587,7 @@
         const oldSuffix = `.${previous.extension}`;
         this.state.responseFilename = this.state.responseFilename.toLowerCase().endsWith(oldSuffix.toLowerCase())
           ? `${this.state.responseFilename.slice(0, -oldSuffix.length)}.${format.extension}`
-          : suggestedDownloadFilename(this.domain && this.domain.name, format.extension);
+          : suggestedDownloadFilename(this.contractName(), format.extension);
         this.renderResponseFileOptions();
         this.updateCurl();
         return;
@@ -5559,10 +5927,10 @@
         } else {
         const requestPath = format.id === "json"
           ? this.queryPath : pathWithDownloadFilename(this.queryPath, filenameValidation.value);
-        response = await fetch(requestPath, {
+        response = await this.transportFetch(requestPath, {
           method: "POST",
-          credentials: "same-origin",
-          headers: {"Content-Type": "application/json", Accept: format.mediaType, "X-CSRF-Token": this.csrfToken},
+          credentials: this.credentials,
+          headers: {"Content-Type": "application/json", Accept: format.mediaType, ...(this.csrfToken ? {"X-CSRF-Token": this.csrfToken} : {})},
           body: JSON.stringify(request),
           signal: controller.signal,
         });
@@ -5628,8 +5996,8 @@
           return;
         }
         // Decorate once so every aggregate chooser uses the same field objects.
-        const detailFields = new Map(collectFields(this.domain).map(field => [field.path, field]));
-        const joins = this.domain?.joins || {};
+        const detailFields = new Map(this.fields.map(field => [field.path, field]));
+        const joins = this.sourceKind === "description" ? this.descriptionJoins : (this.domain?.joins || {});
         const decorate = (field) => {
           const parts = field.id.split("."), prefix = parts.slice(0, -1).join(".");
           const fallback = detailFields.get(field.id)?.leafLabel || humanize(parts.at(-1));
@@ -6411,9 +6779,9 @@
       const cancel = this.root.querySelector("[data-sac-cancel-query]");
       if (cancel) cancel.hidden = false;
       try {
-        const response = await fetch(this.aggregateQueryPath, {
-          method: "POST", credentials: "same-origin",
-          headers: {"Content-Type": "application/json", Accept: "application/json", "X-CSRF-Token": this.csrfToken},
+        const response = await this.transportFetch(this.aggregateQueryPath, {
+          method: "POST", credentials: this.credentials,
+          headers: {"Content-Type": "application/json", Accept: "application/json", ...(this.csrfToken ? {"X-CSRF-Token": this.csrfToken} : {})},
           body: JSON.stringify(request), signal: controller.signal,
         });
         const text = await response.text();
@@ -6474,9 +6842,9 @@
       const cancel = this.root.querySelector("[data-sac-cancel-query]");
       if (cancel) cancel.hidden = false;
       try {
-        const response = await fetch(model.path, {
+        const response = await this.transportFetch(model.path, {
           method: "GET",
-          credentials: "same-origin",
+          credentials: this.credentials,
           headers: {Accept: "application/json"},
           signal: controller.signal,
         });
@@ -6784,6 +7152,7 @@
     DATE_SHORTCUTS,
     associationIsMany,
     collectFields,
+    collectFieldsFromDescription,
     aggregateSetChoices,
     aggregateRowHolds,
     usableAggregateFeatures,

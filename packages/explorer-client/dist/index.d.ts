@@ -63,12 +63,12 @@ export interface UnsupportedExplorerFeature {id: string; label: string; reason: 
 export function unsupportedExplorerFeatures(metadata: ExplorerMetadata): UnsupportedExplorerFeature[];
 export class StaleResultError extends Error {name: "AbortError"; code: "stale_result"; stale: true; constructor(message?: string);}
 export interface ExplorerProfileBinding {fingerprint: string; publication: string; revision?: string;}
-export interface ExplorerProfileContext {profile: string; entry: CatalogEntry; manifest: Manifest; canonicalDomain: Record<string, unknown> | undefined; binding: ExplorerProfileBinding; [key: string]: unknown;}
+export interface ExplorerProfileContext {profile: string; entry: CatalogEntry; manifest: Manifest; canonicalDomain?: Record<string, unknown> | undefined; binding: ExplorerProfileBinding; [key: string]: unknown;}
 /** A canonical profile strategy; `remote_query.explorer.v1` adds a second implementation. */
 export interface ExplorerProfileStrategy<Context extends ExplorerProfileContext = ExplorerProfileContext> {
   id: string;
   accepts(discovery: {manifest: Manifest; entry: CatalogEntry}): boolean;
-  discover(discovery: {client: CanonicalClient; entry: CatalogEntry; manifest: Manifest; canonicalDomain: Context["canonicalDomain"]; signal?: AbortSignal}): Promise<Context>;
+  discover(discovery: {client: CanonicalClient; entry: CatalogEntry; manifest: Manifest; canonicalDomain?: Context["canonicalDomain"]; signal?: AbortSignal}): Promise<Context>;
   describe(context: Context): ExplorerDescriptor;
   translate(request: ExplorerQueryRequest, context: Context): RemoteQuery | ExplorerQuery;
   run(client: CanonicalClient, context: Context, query: any, options: {signal?: AbortSignal; requestId?: string}): Promise<RemoteResult | ExplorerResult>;
@@ -77,11 +77,12 @@ export interface ExplorerProfileStrategy<Context extends ExplorerProfileContext 
   export?(client: CanonicalClient, context: Context, request: ExplorerQueryRequest, format: ExplorerExportFormat, options: {signal?: AbortSignal; requestId?: string}): Promise<ExplorerExportBytes>;
 }
 export const detailProfile: ExplorerProfileStrategy<ExplorerProfileContext & {metadata: ExplorerMetadata; canonicalDomain: Record<string, unknown>}>;
-export interface CanonicalHostAdapterOptions extends ClientOptions {profiles?: ExplorerProfileStrategy<any>[]; supersede?: false | "domain" | "adapter";}
+export interface CanonicalHostAdapterOptions extends ClientOptions {profiles?: ExplorerProfileStrategy<any>[]; supersede?: false | "domain" | "adapter"; cacheDiscovery?: boolean; listConcurrency?: number;}
 export interface CanonicalHostAdapter extends Omit<ExplorerClient, "listDomains" | "getDomain" | "execute"> {
   transport: "canonical";
   profiles: string[];
   binding(domainId: string): (ExplorerProfileBinding & {profile: string}) | undefined;
+  invalidateCache(domainId?: string): void;
   listDomains(options?: {signal?: AbortSignal}): Promise<ExplorerDescriptor[]>;
   getDomain(id: string, options?: {signal?: AbortSignal}): Promise<ExplorerDescriptor>;
   execute(request: ExplorerQueryRequest, options?: {signal?: AbortSignal; requestId?: string; channel?: string}): Promise<ExplorerQueryResponse>;

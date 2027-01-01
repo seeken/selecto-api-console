@@ -285,8 +285,9 @@ test("reads an Explorer query handoff from the URL fragment", () => {
 test("builds host-configurable cURL authentication", () => {
   assert.equal(api.normalizeCurlAuth(undefined), "cookie");
   assert.equal(api.normalizeCurlAuth("BASIC"), "basic");
+  assert.equal(api.normalizeCurlAuth("bearer"), "bearer");
   assert.equal(api.normalizeCurlAuth("none"), "none");
-  assert.throws(() => api.normalizeCurlAuth("bearer"), /basic, cookie, or none/);
+  assert.throws(() => api.normalizeCurlAuth("digest"), /basic, bearer, cookie, or none/);
 
   const renderCurl = (curlAuth) => {
     const editor = {value: '{"select":["id"]}'};

@@ -363,7 +363,10 @@ export async function selectHostTransport(options = {}) {
   const path = canonical.safePath(catalogPath ?? `${String(baseUrl).replace(/\/+$/, "")}/catalog`);
   const headers = new Headers(typeof options.headers === "function" ? options.headers() : options.headers);
   headers.set("accept", "application/json");
-  const response = await (options.fetch ?? globalThis.fetch)(path, {headers, credentials: "same-origin", redirect: "error", signal});
+  const transport = (options.origin !== undefined || options.bearerToken !== undefined || options.credentials !== undefined)
+    ? canonical.authenticatedFetch(options, options.origin)
+    : (options.fetch ?? globalThis.fetch);
+  const response = await transport(path, {headers, credentials: options.credentials ?? "same-origin", redirect: "error", signal});
   if ([404, 405, 410].includes(response.status)) return "spa";
   if (!response.ok) throw new canonical.CanonicalHttpError(response.status, {error: {code: "transport_selection_failed", message: `canonical catalog probe failed (${response.status})`}});
   let body;
@@ -395,8 +398,9 @@ export const detailProfile = Object.freeze({
   id: "remote_query.v1",
   accepts({manifest, entry}) { return manifest.profiles.includes("remote_query.v1") && typeof entry.explorer_metadata === "string"; },
   async discover({client, entry, manifest, canonicalDomain, signal}) {
-    const metadata = assertExplorerMetadata(await client.metadata(entry.explorer_metadata, signal), manifest, entry, canonicalDomain);
-    return {profile: "remote_query.v1", entry, manifest, canonicalDomain, metadata,
+    const domain = canonicalDomain ?? await client.domain(manifest, signal);
+    const metadata = assertExplorerMetadata(await client.metadata(entry.explorer_metadata, signal), manifest, entry, domain);
+    return {profile: "remote_query.v1", entry, manifest, canonicalDomain: domain, metadata,
       binding: {fingerprint: metadata.domain.fingerprint, publication: metadata.domain.publication}};
   },
   describe(context) { return toExplorerDescriptor(context.metadata); },
@@ -1246,28 +1250,51 @@ export const explorerProfile = Object.freeze({
  * `metadata.canonical.unsupported`; unsupported intent is refused explicitly.
  */
 export function createCanonicalHostAdapter(options = {}) {
-  const {profiles = [explorerProfile, detailProfile], supersede = false, ...clientOptions} = options;
+  const {profiles = [explorerProfile, detailProfile], supersede = false, cacheDiscovery = false, listConcurrency = 4, ...clientOptions} = options;
   if (!Array.isArray(profiles) || !profiles.length) throw new TypeError("At least one canonical profile strategy is required");
   if (![false, "domain", "adapter"].includes(supersede)) throw new TypeError("supersede must be false, \"domain\" or \"adapter\"");
   const client = canonical.createCanonicalClient(clientOptions);
   const explorer = createExplorerClient(clientOptions);
   const bindings = new Map();
+  const discovered = new Map();
   const sequences = new Map();
   const inflight = new Map();
 
-  async function discover(id, signal) {
-    const catalog = await client.catalog(signal);
-    const entry = catalog.domains.find((domain) => domain.id === id);
-    if (!entry) refuse("domainId", "domain is unavailable in the current publication", "operation_forbidden");
+  async function discoverEntry(entry, signal) {
     const manifest = await client.manifest(entry.manifest, signal);
     const strategy = profiles.find((profile) => profile.accepts({entry, manifest}));
     if (!strategy) refuse("domainId", "the host advertises no supported canonical explorer profile", "operation_unsupported");
     // The built-in Explorer strategy binds the public features directly to the
-    // manifest. A host can keep the physical domain private. Always validate
-    // advertised documents, and retain full discovery for other strategies.
-    const privateDomain = strategy === explorerProfile && !manifest.routes.some(route => route.operation_id === "getDomain");
+    // manifest. A host can keep the physical domain private (omitting getDomain
+    // or publishing caller-scoped describeDomain instead). Always validate
+    // advertised full-domain documents, and retain full discovery for other strategies.
+    const privateDomain = strategy === explorerProfile && (
+      !manifest.routes.some((route) => route.operation_id === "getDomain")
+      || manifest.routes.some((route) => route.operation_id === "describeDomain")
+    );
     const canonicalDomain = privateDomain ? undefined : await client.domain(manifest, signal);
-    return {strategy, context: await strategy.discover({client, entry, manifest, canonicalDomain, signal})};
+    const context = await strategy.discover({client, entry, manifest, canonicalDomain, signal});
+    const resolved = {strategy, context};
+    if (cacheDiscovery) discovered.set(entry.id, resolved);
+    return resolved;
+  }
+  async function discover(id, signal) {
+    const catalog = await client.catalog(signal);
+    const entry = catalog.domains.find((domain) => domain.id === id);
+    if (!entry) refuse("domainId", "domain is unavailable in the current publication", "operation_forbidden");
+    return discoverEntry(entry, signal);
+  }
+  async function mapWithConcurrency(items, limit, worker) {
+    const results = new Array(items.length);
+    const count = Math.max(1, Math.min(limit, items.length || 1));
+    let next = 0;
+    await Promise.all(Array.from({length: count}, async () => {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await worker(items[index], index);
+      }
+    }));
+    return results;
   }
   function describe(id, {strategy, context}) {
     const descriptor = strategy.describe(context);
@@ -1277,7 +1304,8 @@ export function createCanonicalHostAdapter(options = {}) {
   // The live discovery must match the publication, profile and features
   // revision the UI loaded; drift is refused before any query (visible re-bind).
   async function bound(request, signal) {
-    const {strategy, context} = await discover(request.domainId, signal);
+    const cached = cacheDiscovery ? discovered.get(request.domainId) : undefined;
+    const {strategy, context} = cached ?? await discover(request.domainId, signal);
     const loaded = bindings.get(request.domainId);
     if (loaded && loaded.profile !== context.profile) refuse("request", "the host's explorer profile changed; reload the domain", "stale_domain_fingerprint");
     if (loaded && loaded.revision !== undefined && loaded.revision !== context.binding.revision) refuse("request", "the host's explorer features changed; reload the domain", "stale_explorer_features");
@@ -1296,9 +1324,14 @@ export function createCanonicalHostAdapter(options = {}) {
     profiles: profiles.map((profile) => profile.id),
     /** The publication identity a domain is bound to, as loaded by the UI. */
     binding(id) { const value = bindings.get(id); return value ? {...value} : undefined; },
+    /** Clear cached discovery and bindings (call on tenant/identity switch or 409 reload). */
+    invalidateCache(id) {
+      if (id === undefined) { discovered.clear(); bindings.clear(); }
+      else { discovered.delete(id); bindings.delete(id); }
+    },
     async listDomains(requestOptions = {}) {
       const catalog = await client.catalog(requestOptions.signal);
-      return Promise.all(catalog.domains.map(async (entry) => describe(entry.id, await discover(entry.id, requestOptions.signal))));
+      return mapWithConcurrency(catalog.domains, listConcurrency, async (entry) => describe(entry.id, await discoverEntry(entry, requestOptions.signal)));
     },
     async getDomain(id, requestOptions = {}) { return describe(id, await discover(id, requestOptions.signal)); },
     async execute(request, requestOptions = {}) {
@@ -1316,7 +1349,15 @@ export function createCanonicalHostAdapter(options = {}) {
       try {
         const {strategy, context, effective} = await bound(request, controller.signal);
         const query = strategy.translate(effective, context);
-        const envelope = await strategy.run(client, context, query, {signal: controller.signal, requestId: requestOptions.requestId});
+        let envelope;
+        try {
+          envelope = await strategy.run(client, context, query, {signal: controller.signal, requestId: requestOptions.requestId});
+        } catch (error) {
+          if (cacheDiscovery && error instanceof canonical.CanonicalHttpError && error.status === 409) {
+            discovered.delete(request.domainId);
+          }
+          throw error;
+        }
         if (key !== null && sequences.get(key) !== sequence) throw new StaleResultError();
         if (controller.signal.aborted) throw controller.signal.reason ?? new StaleResultError("request cancelled");
         return strategy.toResponse(envelope, effective, context);
