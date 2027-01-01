@@ -846,6 +846,10 @@
   const AGGREGATE_LABELS = {count: "Count", count_distinct: "Distinct count", sum: "Sum", avg: "Average", min: "Minimum", max: "Maximum",
     true_count: "True count", false_count: "False count", true_percentage: "True percentage"};
 
+  function aggregateAlias(measure) {
+    return String(measure.alias || "").trim();
+  }
+
   // A selecto.explorer-features v1 document that offers grouped aggregates.
   function usableAggregateFeatures(document) {
     return isPlainObject(document) && document.format === "selecto.explorer-features" && document.format_version === 1
@@ -5706,15 +5710,14 @@
         state.groupSelections = state.groupSelections?.filter(entry => state.groupBy.includes(entry.id));
         delete state.selectGroupOrder; delete state.selectionLayout; delete state.importedSets;
         state.aggregates = state.aggregates.filter(measure => {
-          try {this.aggregateImportedSelection({aggregate:measure.fn, ...(measure.field ? {field:measure.field} : {}), alias:measure.alias, ...measure.retained}); return true;}
+          try {this.aggregateImportedSelection({aggregate:measure.fn, ...(measure.field ? {field:measure.field} : {}), alias:aggregateAlias(measure), ...measure.retained}); return true;}
           catch (_) {return false;}
         });
         state.sets = [];
         if (!state.groupBy.length) {state.grouping = "none"; delete state.subtotal_position;}
         if (state.pivot && !state.groupBy.includes(state.pivot.column)) delete state.pivot;
         delete state.pivotChoices; delete state.pivotInputError;
-        const sortable = new Set(this.aggregateSortFields().map(field => field.path));
-        state.orders = state.orders.filter(order => sortable.has(order.field));
+        this.pruneAggregateReferences(state);
       });
       this.announceChooser(`Rows of changed. Groups and measures unavailable for this target were removed. Filters still apply to ${this.aggregateRowsLabels().label}.`);
     }
@@ -5726,7 +5729,27 @@
     }
 
     aggregateMeasureIds(state = this.aggregateState) {
-      return state.aggregates.flatMap(a => a.fn === "bucket_count" ? (a.retained?.buckets?.ranges || []).map((_, i) => `${a.alias}__bucket_${i + 1}`) : [a.alias]);
+      return state.aggregates.flatMap(a => {
+        const alias = aggregateAlias(a);
+        return a.fn === "bucket_count" ? (a.retained?.buckets?.ranges || []).map((_, i) => `${alias}__bucket_${i + 1}`) : [alias];
+      });
+    }
+
+    pruneAggregateReferences(state) {
+      const sortable = new Set(this.aggregateSortFields().map(field => field.path));
+      // A duplicate alias can outlive its original measure during an edit.
+      // A remaining column with the same name must not inherit its references.
+      const lostOwner = (reference, id) => {
+        const owner = this.aggregateAliasOwners?.get(reference);
+        return owner && owner.id === id && !state.aggregates.includes(owner.item);
+      };
+      state.orders = (state.orders || []).filter(order => sortable.has(order.field) && !lostOwner(order, order.field));
+      const top = state.pivot?.top;
+      if (top && (lostOwner(top, top.measure) || !this.aggregateMeasureIds(state).includes(top.measure))) {
+        // Choosing a replacement changes the ranking. Keep Run blocked until the user selects it.
+        top.measure = "";
+        this.aggregateAliasOwners?.delete(top);
+      }
     }
 
     aggregatePivotValueValid(value, type) {
@@ -5821,7 +5844,9 @@
           const add = element("button", "sac-text-button", "Add value"); add.type = "button"; add.dataset.sacAggregateAction = "pivot-add-value";
           section.append(valueInput, add, element("p", "sac-help", "Enter one typed value, then press Enter or Add value. Use (empty) above for null. Chosen values keep their selection order."));
         } else if (mode === "top") {
-          section.append(input("Top-N limit", "pivot-top-limit", pivot.top.limit, "number"), selector("Rank by measure", "pivot-top-measure", this.aggregateMeasureIds().map(id => ({value:id,label:id})), pivot.top.measure),
+          const ranks = this.aggregateMeasureIds().map(id => ({value:id,label:id}));
+          if (!pivot.top.measure) ranks.unshift({value:"", label:"Choose a measure"});
+          section.append(input("Top-N limit", "pivot-top-limit", pivot.top.limit, "number"), selector("Rank by measure", "pivot-top-measure", ranks, pivot.top.measure),
             selector("Value order", "pivot-top-order", [{value:"rank",label:"Rank"},{value:"natural",label:"Natural"}], pivot.top.order || "rank"));
         }
         section.append(check("Other", "pivot-other", pivot.other === true), check("Totals", "pivot-totals", pivot.totals !== false));
@@ -5928,7 +5953,7 @@
       const select = groupSelect.slice();
       state.aggregates.forEach((aggregate, index) => {
         const label = `Aggregate ${index + 1}`;
-        const alias = String(aggregate.alias || "").trim();
+        const alias = aggregateAlias(aggregate);
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) invalid("data", `${label} needs a name of letters, digits and underscores.`);
         const columnIds = aggregate.fn === "bucket_count" ? (aggregate.retained?.buckets?.ranges || []).map((_, i) => `${alias}__bucket_${i + 1}`) : [alias];
         columnIds.forEach(id => {if (aliases.has(id)) invalid("data", `${label} repeats the name ${id}.`); aliases.add(id);});
@@ -6069,8 +6094,13 @@
       if (!this.aggregateState.groupBy.length) return [];
       return [
         ...this.aggregateSelectedGroupFields().filter(f => f.sortable && this.aggregateState.groupBy.includes(f.id) && f.id !== this.aggregateState.pivot?.column).map(f => ({...f, path: f.id})),
-        ...this.aggregateState.aggregates.filter(a => a.alias).flatMap(a => a.fn === "bucket_count"
-          ? (a.retained?.buckets?.ranges || []).map((range, i) => ({path:`${a.alias}__bucket_${i + 1}`, label:`${a.alias}: ${range.label}`})) : [{path: a.alias, label: a.alias}]),
+        ...this.aggregateState.aggregates.flatMap(a => {
+          const alias = aggregateAlias(a);
+          if (!alias) return [];
+          return a.fn === "bucket_count"
+            ? (a.retained?.buckets?.ranges || []).map((range, i) => ({path:`${alias}__bucket_${i + 1}`, label:`${alias}: ${range.label}`}))
+            : [{path: alias, label: alias}];
+        }),
       ];
     }
 
@@ -6204,7 +6234,7 @@
     addAggregateMeasure(fn, field = "") {
       if (!this.aggregateFunctions().includes(fn) || (!field && fn !== "count")
           || field && !this.aggregateMeasureFields(fn).some(f => f.id === field)) return false;
-      const taken = new Set([...this.aggregateState.groupBy, ...this.aggregateState.aggregates.map(a => String(a.alias).trim())]);
+      const taken = new Set([...this.aggregateState.groupBy, ...this.aggregateState.aggregates.map(aggregateAlias)]);
       const base = `${fn}${field ? `_${field}` : ""}`.replace(/[^A-Za-z0-9_]/g, "_");
       let alias = base, number = 2;
       while (taken.has(alias)) alias = `${base}_${number++}`;
@@ -6235,7 +6265,7 @@
       const next = this.aggregateMeasureIds({aggregates: [{...measure, alias}]});
       const update = (reference, key) => {
         const matches = columns.filter(column => column.id === reference[key]);
-        const unique = matches.length === 1 && (key === "measure" || !state.groupBy?.includes(reference[key]));
+        const unique = reference[key] !== "" && matches.length === 1 && (key === "measure" || !state.groupBy?.includes(reference[key]));
         const owner = unique ? {...matches[0]} : owners.get(reference);
         if (!owner || owner.id !== reference[key]) return;
         if (owner.item === measure) reference[key] = owner.id = next[owner.position];
@@ -6246,9 +6276,11 @@
       measure.alias = alias;
       const rank = this.root.querySelector('[data-sac-aggregate-control="pivot-top-measure"]');
       if (rank) {
-        this.aggregateMeasureIds().forEach((id, i) => {
-          rank.children[i].value = id;
-          rank.children[i].textContent = id;
+        const ids = this.aggregateMeasureIds();
+        const offset = rank.children.length - ids.length; // Optional "Choose a measure" entry.
+        ids.forEach((id, i) => {
+          rank.children[i + offset].value = id;
+          rank.children[i + offset].textContent = id;
         });
         rank.value = state.pivot.top.measure;
       }
@@ -6333,8 +6365,7 @@
             state.groupSelections = state.groupSelections?.filter(entry => entry.id !== labelId);
           }
           if (!items.length) {delete state.subtotal_position; state.grouping = "none"; state.orders = []; delete state.ordersPresent;}}
-        const sortable = new Set(this.aggregateSortFields().map(f => f.path));
-        state.orders = (state.orders || []).filter(order => sortable.has(order.field));
+        this.pruneAggregateReferences(state);
       });
       this.announceChooser(`${action.endsWith("-remove") ? "Removed" : "Moved"} ${label}${action.endsWith("-remove") ? "" : ` to position ${position + 1}`}.`);
       const nodes = this.root.querySelectorAll(`[data-sac-aggregate-action="${group ? "group" : "aggregate"}-remove"]`);

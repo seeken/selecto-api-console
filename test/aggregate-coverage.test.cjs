@@ -349,3 +349,97 @@ test('Enter commits a pivot chip while composition does not, and published choic
   const doneIndex=x.console.aggregatePivotChoices().indexOf('done'),box=x.root.querySelectorAll('[data-sac-aggregate-control="pivot-value"]')[doneIndex];
   box.checked=true;x.console.onChange({target:box});assert.deepEqual(exported(x).query.pivot.values,['open','done']);
 }));
+
+test("typing alias whitespace keeps the selected column, ordering and pivot rank aligned", () => withDOM(async () => {
+  const x = await instance({hash: hashFor(withQuery({rollup: false,
+    order_by: [{field: "total_amount", direction: "desc"}],
+    pivot: {column: "channel", top: {limit: 2, measure: "total_amount"}}
+  }))});
+  rename(x, 1, "  revenue  ");
+  assert.equal(x.node("run").disabled, false);
+  const query = exported(x).query;
+  assert.equal(query.select.at(-1).alias, "revenue");
+  assert.equal(query.order_by[0].field, "revenue");
+  assert.equal(query.pivot.top.measure, "revenue");
+  assert.equal(x.root.querySelector('[data-sac-aggregate-control="pivot-top-measure"]').value, "revenue");
+  rename(x, 1, "  ");
+  assert.equal(x.node("run").disabled, true);
+  assert.ok(x.console.aggregateSortFields().every(field => field.path.trim().length));
+  rename(x, 1, " total ");
+  assert.equal(exported(x).query.order_by[0].field, "total");
+  assert.equal(exported(x).query.pivot.top.measure, "total");
+}));
+
+for (const operation of ["remove", "retarget"]) {
+  test("a stale rank after " + operation + " requires an explicit replacement from the remaining measures", () => withDOM(async () => {
+    const doc = coverageFeatures();
+    doc.retargets[0].fields.push(field("region", "string"), field("channel", "string"));
+    const x = await instance({featureResponse: doc, hash: hashFor(withQuery({rollup: false,
+      pivot: {column: "channel", top: {limit: 2, measure: "total_amount"}}
+    }))});
+    if (operation === "remove") x.console.aggregateAction({dataset: {sacAggregateAction: "aggregate-remove", index: "1"}});
+    else control(x, "retarget", "notes");
+    const selector = x.root.querySelector('[data-sac-aggregate-control="pivot-top-measure"]');
+    assert.equal(x.console.aggregateState.pivot.top.measure, "");
+    assert.deepEqual(selector.children.map(option => option.value), ["", "count"]);
+    rename(x, 0, "");
+    rename(x, 0, " count ");
+    assert.equal(x.console.aggregateState.pivot.top.measure, "");
+    assert.deepEqual(selector.children.map(option => option.value), ["", "count"]);
+    assert.equal(x.node("run").disabled, true);
+    control(x, "pivot-top-measure", "count");
+    assert.equal(x.node("run").disabled, false);
+    assert.equal(exported(x).query.pivot.top.measure, "count");
+  }));
+}
+
+test("retargeting a draft without ordering preserves a valid trimmed count", () => withDOM(async () => {
+  const x = await instance({hash: hashFor(base())});
+  delete x.console.aggregateState.orders;
+  rename(x, 0, " count ");
+  control(x, "retarget", "notes");
+  assert.deepEqual(x.console.aggregateState.orders, []);
+  assert.deepEqual(exported(x).query.select, [{aggregate: "count", alias: "count"}]);
+}));
+
+test("top-N allows the advertised limit with Other while explicit buckets count Other", () => withDOM(async () => {
+  const x = await instance({hash: hashFor(base())});
+  const top = limit => ({column: "channel", other: true, top: {limit, measure: "count"}});
+  const errors = pivot => x.console.aggregatePivotErrors({pivot});
+  assert.deepEqual(errors(top(4)), []);
+  assert.match(errors(top(5)).join(" "), /Top-N/);
+  assert.match(errors({column: "channel", values: ["a", "b", "c", "d"], other: true}).join(" "), /including Other/);
+}));
+
+for (const operation of ["remove owner", "retarget", "discard edit"]) {
+  test("duplicate measure names preserve reference ownership on " + operation, () => withDOM(async () => {
+    const doc = coverageFeatures();
+    doc.retargets[0].fields.push(field("region", "string"), field("channel", "string"));
+    const x = await instance({featureResponse: doc, hash: hashFor(withQuery({rollup: false,
+      order_by: [{field: "total_amount", direction: "desc"}],
+      pivot: {column: "channel", top: {limit: 2, measure: "total_amount"}}
+    }))});
+    rename(x, 0, "  total_amount  ");
+    assert.equal(x.node("run").disabled, true);
+    if (operation === "retarget") control(x, "retarget", "notes");
+    else x.console.aggregateAction({dataset: {sacAggregateAction: "aggregate-remove", index: operation === "remove owner" ? "1" : "0"}});
+    const state = x.console.aggregateState;
+    assert.deepEqual(x.console.aggregateMeasureIds(), ["total_amount"]);
+    if (operation === "discard edit") {
+      assert.equal(x.node("run").disabled, false);
+      assert.equal(exported(x).query.order_by[0].field, "total_amount");
+      assert.equal(exported(x).query.pivot.top.measure, "total_amount");
+      return;
+    }
+    assert.equal(x.node("run").disabled, true);
+    assert.deepEqual(state.orders, []);
+    assert.equal(state.pivot.top.measure, "");
+    rename(x, 0, " ");
+    rename(x, 0, " replacement ");
+    assert.equal(state.pivot.top.measure, "");
+    assert.equal(x.node("run").disabled, true);
+    control(x, "pivot-top-measure", "replacement");
+    assert.equal(x.node("run").disabled, false);
+    assert.equal(exported(x).query.pivot.top.measure, "replacement");
+  }));
+}

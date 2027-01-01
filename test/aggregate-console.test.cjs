@@ -217,3 +217,17 @@ test("an initial group and measure name collision never binds the ranking to the
   assert.equal(state.orders[0].field, "state");
   assert.equal(state.pivot.top.measure, "count");
 });
+
+test("bucket aliases use the same trimmed names for sorting and ranking", () => {
+  const console = instance(), state = console.aggregateState;
+  state.groupBy = ["state"];
+  state.aggregates = [{fn: "bucket_count", alias: "sales", retained: {buckets: {ranges: [{label: "High"}]}}}];
+  state.orders = [{field: "sales__bucket_1"}];
+  state.pivot = {top: {measure: "sales__bucket_1"}};
+  console.root.querySelector = () => null;
+  console.renameAggregate(0, "  renamed  ");
+  assert.equal(state.orders[0].field, "renamed__bucket_1");
+  assert.equal(state.pivot.top.measure, "renamed__bucket_1");
+  assert.deepEqual(console.aggregateMeasureIds(), ["renamed__bucket_1"]);
+  assert.ok(console.aggregateSortFields().some(field => field.path === "renamed__bucket_1" && field.label === "renamed: High"));
+});
