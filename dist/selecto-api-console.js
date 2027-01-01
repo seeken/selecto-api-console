@@ -1048,19 +1048,19 @@ function assertExplorerResult(value, {features, query = {}, requestId} = {}) {
   if (rowFormat !== (query.row_format ?? "arrays")) throw new CanonicalWireError("response.data.row_format", "does not match request");
   const rows = array(data.rows, "response.data.rows");
   const cell = (row, column, j) => rowFormat === "arrays" ? row[j] : row[column.id];
-  const validateRow = (row, i) => {
-    if (rowFormat === "arrays") { if (!Array.isArray(row) || row.length !== columns.length) throw new CanonicalWireError(`rows.${i}`, "row width differs from columns"); }
-    else { record(row, `rows.${i}`); if (Object.keys(row).length !== ids.size || Object.keys(row).some((key) => !ids.has(key))) throw new CanonicalWireError(`rows.${i}`, "row keys differ from columns"); }
+  const validateRow = (row, path) => {
+    if (rowFormat === "arrays") { if (!Array.isArray(row) || row.length !== columns.length) throw new CanonicalWireError(path, "row width differs from columns"); }
+    else { record(row, path); if (Object.keys(row).length !== ids.size || Object.keys(row).some((key) => !ids.has(key))) throw new CanonicalWireError(path, "row keys differ from columns"); }
     columns.forEach((column, j) => {
       const item = cell(row, column, j);
-      if (column.type !== "collection") { explorerScalar(item, column, `rows.${i}.${column.id}`); return; }
-      array(item, `rows.${i}.${column.id}`).forEach((child, k) => {
+      if (column.type !== "collection") { explorerScalar(item, column, `${path}.${column.id}`); return; }
+      array(item, `${path}.${column.id}`).forEach((child, k) => {
         const width = subtables[column.id].columns.length;
-        if (Array.isArray(child) ? child.length !== width : Object.keys(record(child, `rows.${i}.${column.id}.${k}`)).length !== width) throw new CanonicalWireError(`rows.${i}.${column.id}.${k}`, "child width differs from subtable columns");
+        if (Array.isArray(child) ? child.length !== width : Object.keys(record(child, `${path}.${column.id}.${k}`)).length !== width) throw new CanonicalWireError(`${path}.${column.id}.${k}`, "child width differs from subtable columns");
       });
     });
   };
-  rows.forEach(validateRow);
+  rows.forEach((row, i) => validateRow(row, `rows.${i}`));
   if (data.rollup_ancestors !== undefined) {
     const ancestors = array(data.rollup_ancestors, "response.data.rollup_ancestors");
     const depth = query.group_by?.length ?? 0;
@@ -1072,7 +1072,7 @@ function assertExplorerResult(value, {features, query = {}, requestId} = {}) {
       record(entry, path);
       const level = integer(entry.level, path + ".level");
       if (level < 1 || level >= depth) throw new CanonicalWireError(path, "expected a subtotal level");
-      validateRow(entry.row, path);
+      validateRow(entry.row, path + ".row");
     });
   }
   if (integer(data.row_count, "response.data.row_count") !== rows.length) throw new CanonicalWireError("row_count", "differs from returned rows");

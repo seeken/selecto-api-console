@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {assertExactResultNumbers} from "@selecto/canonical-client";
+import {assertExactResultNumbers, assertExplorerResult} from "@selecto/canonical-client";
 import {createCanonicalHostAdapter, parseBucketRanges, planExplorerV1Query, toExplorerV1Descriptor, toExplorerV1Response, ExplorerIntentError} from "../dist/index.js";
 
 // A synthetic explorer.v1 host (independently authored; shapes follow
@@ -140,7 +140,21 @@ test("typed value tones and page ancestors preserve false, null and exact totals
   envelope.data.rollup_ancestors = [{level: 2, row: [false, null, "32.30"]}];
   assert.throws(convert, /subtotal level/);
   envelope.data.rollup_ancestors = [{level: 1, row: [false]}];
-  assert.throws(convert, /row width/);
+  assert.throws(convert, {path: "rollup_ancestors.0.row", message: /row width/});
+  envelope.data.rollup_ancestors = [{level: 1, row: ["false", null, "32.30"]}];
+  assert.throws(convert, {path: "rollup_ancestors.0.row.active"});
+  const objects = structuredClone(envelope);
+  objects.data.row_format = "objects";
+  objects.data.rows = [{active: false, id: 2, sum_source_amount: "10"}];
+  const validate = () => assertExplorerResult(objects, {features: doc, query: {...query, row_format: "objects"}});
+  const parent = {active: false, id: null, sum_source_amount: "32.30"};
+  objects.data.rollup_ancestors[0].row = parent;
+  assert.equal(validate(), objects);
+  objects.data.rollup_ancestors[0].row = {active: false};
+  assert.throws(validate, {path: "rollup_ancestors.0.row", message: /row keys/});
+  objects.data.rollup_ancestors[0].row = parent;
+  objects.data.rows[0].id = "bad";
+  assert.throws(validate, {path: "rows.0.id"});
   envelope.data.rollup_ancestors = [{level: 1, row: [false, null, 32.3]}];
   columns[2].encoding = "json";
   assert.throws(() => assertExactResultNumbers(envelope, new Map([["/data/rollup_ancestors/0/row/2", "32.300000000000001"]])), /inexact numeric/);
